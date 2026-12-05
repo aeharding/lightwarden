@@ -203,7 +203,8 @@ test("E2E: Argon2id KDF + 2FA TOTP challenge flow", async () => {
     const challenge = await step1.json();
     assert.ok(challenge.TwoFactorProviders2);
 
-    // With 2FA token -> 200 & decrypts cleanly
+    // With 2FA token + twoFactorRemember=1 -> 200, issues TwoFactorToken & decrypts cleanly
+    const deviceId = "device-remember-test-0001";
     const step2 = await fetch(`${baseUrl}/identity/connect/token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -211,12 +212,49 @@ test("E2E: Argon2id KDF + 2FA TOTP challenge flow", async () => {
         grant_type: "password",
         username: email,
         password: hash,
+        deviceIdentifier: deviceId,
         twoFactorProvider: "0",
         twoFactorToken: "654321",
+        twoFactorRemember: "1",
       }).toString(),
     });
     assert.equal(step2.status, 200);
     const tok = await step2.json();
+    assert.ok(tok.TwoFactorToken, "Expected TwoFactorToken when twoFactorRemember=1");
+
+    // Subsequent login with twoFactorProvider=5 + remembered token + same deviceIdentifier bypasses 2FA
+    const step3 = await fetch(`${baseUrl}/identity/connect/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "password",
+        username: email,
+        password: hash,
+        deviceIdentifier: deviceId,
+        twoFactorProvider: "5",
+        twoFactorToken: tok.TwoFactorToken,
+        twoFactorRemember: "0",
+      }).toString(),
+    });
+    assert.equal(step3.status, 200);
+
+    // Wrong deviceIdentifier rejects remembered token and falls back to 2FA challenge
+    const step4 = await fetch(`${baseUrl}/identity/connect/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "password",
+        username: email,
+        password: hash,
+        deviceIdentifier: "other-device-9999",
+        twoFactorProvider: "5",
+        twoFactorToken: tok.TwoFactorToken,
+        twoFactorRemember: "0",
+      }).toString(),
+    });
+    assert.equal(step4.status, 400);
+    const fallbackChallenge = await step4.json();
+    assert.ok(fallbackChallenge.TwoFactorProviders2);
     const sync = await (
       await fetch(`${baseUrl}/api/sync`, { headers: { Authorization: `Bearer ${tok.access_token}` } })
     ).json();

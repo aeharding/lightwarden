@@ -2,6 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import * as api from "../lib/api";
 import { sanitizeFilename } from "../lib/export";
 import {
+  clearRememberedTwoFactorToken,
+  loadPersistentDeviceId,
+  loadRememberedTwoFactorToken,
+  savePersistentDeviceId,
+  saveRememberedTwoFactorToken,
+} from "../lib/prefs";
+import {
   buildKdfConfig,
   createVaultCryptoSession,
   deriveMasterPasswordHash,
@@ -102,6 +109,7 @@ export interface AuthParams {
   password: string;
   twoFactorToken?: string;
   twoFactorProvider?: number;
+  rememberDevice?: boolean;
 }
 
 export interface UseVaultSessionOptions {
@@ -484,18 +492,44 @@ export function useVaultSession({
       const pre = await api.prelogin(params.email);
       const kdf = buildKdfConfig(pre);
       const passwordHash = await deriveMasterPasswordHash(params.password, params.email, kdf);
+      const deviceId = api.getDeviceIdentifier(loadPersistentDeviceId());
+
+      // Automatically use Vaultwarden's 30-day TwoFactorToken (provider = 5) if previously remembered
+      let effectiveProvider = params.twoFactorProvider;
+      let effectiveToken = params.twoFactorToken;
+      let usedRememberedToken = false;
+      if (effectiveToken === undefined && effectiveProvider === undefined) {
+        const saved2fa = loadRememberedTwoFactorToken(params.email);
+        if (saved2fa) {
+          effectiveProvider = 5;
+          effectiveToken = saved2fa;
+          usedRememberedToken = true;
+        }
+      }
+
       const loginRes = await api.loginWithPassword({
         email: params.email,
         passwordHash,
-        twoFactorToken: params.twoFactorToken,
-        twoFactorProvider: params.twoFactorProvider,
+        twoFactorToken: effectiveToken,
+        twoFactorProvider: effectiveProvider,
+        twoFactorRemember: usedRememberedToken ? false : Boolean(params.rememberDevice),
+        deviceIdentifier: deviceId,
       });
 
       if (loginRes.kind === "twoFactor") {
+        if (usedRememberedToken) {
+          // Stored 30-day 2FA remember token expired or was revoked — clear & prompt cleanly
+          clearRememberedTwoFactorToken(params.email);
+          return { ...loginRes.challenge, errorDescription: undefined };
+        }
         return loginRes.challenge;
       }
 
       const token = loginRes.token;
+      if (params.rememberDevice && token.TwoFactorToken) {
+        savePersistentDeviceId(deviceId);
+        saveRememberedTwoFactorToken(params.email, token.TwoFactorToken);
+      }
       const rawSync = await api.syncVault(token.access_token);
 
       const tokenKdf = buildKdfConfig({

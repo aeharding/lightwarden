@@ -15,6 +15,7 @@ interface LoginViewProps {
     password: string;
     twoFactorToken?: string;
     twoFactorProvider?: number;
+    rememberDevice?: boolean;
   }) => Promise<TwoFactorChallenge | null>;
   onRequestEmail2fa: (email: string, password: string) => Promise<void>;
 }
@@ -43,6 +44,7 @@ export function LoginView({
   const [challenge, setChallenge] = useState<TwoFactorChallenge | null>(null);
   const [selectedProvider, setSelectedProvider] = useState<number>(0);
   const [twoFactorToken, setTwoFactorToken] = useState("");
+  const [rememberDevice, setRememberDevice] = useState(false);
   const [busy, setBusy] = useState(false);
   const [emailSent, setEmailSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,6 +75,7 @@ export function LoginView({
         password,
         twoFactorProvider: 7,
         twoFactorToken: assertionJson,
+        rememberDevice,
       });
       if (nextChallenge) {
         autoTriggeredWebAuthnRef.current = nextChallenge;
@@ -144,6 +147,7 @@ export function LoginView({
         password,
         twoFactorToken: challenge ? normalizedToken : undefined,
         twoFactorProvider: challenge ? selectedProvider : undefined,
+        rememberDevice: challenge ? rememberDevice : false,
       });
       if (nextChallenge) {
         const wasChallenged = Boolean(challenge);
@@ -318,6 +322,17 @@ export function LoginView({
                     </div>
                   </>
                 )}
+
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    className="lw-checkbox"
+                    checked={rememberDevice}
+                    onChange={(e) => setRememberDevice((e.target as HTMLInputElement).checked)}
+                    disabled={busy}
+                  />
+                  Remember this device (30 days)
+                </label>
               </>
             )}
 

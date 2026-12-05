@@ -33,8 +33,12 @@ function generateUuidV4(): string {
 
 let cachedDeviceId: string | null = null;
 
-function getDeviceIdentifier(): string {
-  // Stable per-tab in-memory UUID (never persisted to localStorage or exposed on globalThis)
+export function getDeviceIdentifier(preferredId?: string | null): string {
+  // Use persisted device UUID when 2FA Remember-Me is active, otherwise stable per-tab in-memory UUID
+  if (preferredId) {
+    cachedDeviceId = preferredId;
+    return preferredId;
+  }
   if (!cachedDeviceId) {
     cachedDeviceId = generateUuidV4();
   }
@@ -121,6 +125,8 @@ export async function loginWithPassword(params: {
   passwordHash: string;
   twoFactorToken?: string;
   twoFactorProvider?: number;
+  twoFactorRemember?: boolean;
+  deviceIdentifier?: string;
   baseUrl?: string;
 }): Promise<LoginResult> {
   const normalizedEmail = params.email.trim().toLowerCase();
@@ -128,21 +134,21 @@ export async function loginWithPassword(params: {
   form.set("scope", "api offline_access");
   form.set("client_id", "web");
   form.set("deviceType", "9"); // Chrome/Web
-  form.set("deviceIdentifier", getDeviceIdentifier());
+  form.set("deviceIdentifier", getDeviceIdentifier(params.deviceIdentifier));
   form.set("deviceName", "Lightwarden Web");
   form.set("grant_type", "password");
   form.set("username", normalizedEmail);
   form.set("password", params.passwordHash);
 
   if (params.twoFactorToken !== undefined && params.twoFactorProvider !== undefined) {
-    // WebAuthn (provider 7) sends a raw JSON assertion string; numeric OTPs strip spaces
+    // WebAuthn (provider 7) & Remember (provider 5) send raw strings; numeric OTPs strip spaces
     const tokenVal =
-      params.twoFactorProvider === 7
+      params.twoFactorProvider === 7 || params.twoFactorProvider === 5
         ? params.twoFactorToken
         : params.twoFactorToken.replace(/\s+/g, "");
     form.set("twoFactorToken", tokenVal);
     form.set("twoFactorProvider", String(params.twoFactorProvider));
-    form.set("twoFactorRemember", "0");
+    form.set("twoFactorRemember", params.twoFactorRemember ? "1" : "0");
   }
 
   const res = await fetch(`${params.baseUrl ?? ""}/identity/connect/token`, {

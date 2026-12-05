@@ -48,6 +48,7 @@ export interface TokenResponse {
   KdfMemory?: number | null;
   KdfParallelism?: number | null;
   ForcePasswordReset?: boolean;
+  TwoFactorToken?: string;
   UserDecryptionOptions?: unknown;
 }
 

@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import { buildBitwardenJsonExport } from "../lib/export";
 import {
   buildInstanceConfigJson,
@@ -12,7 +12,7 @@ import {
   type ThemePref,
 } from "../lib/prefs";
 import type { CipherView, FolderView } from "../lib/types";
-import { IconCheck, IconCopy, IconDownload, IconLock, IconRestore } from "./Icons";
+import { IconCheck, IconCopy, IconDownload, IconLock, IconRestore, IconUpload, IconX } from "./Icons";
 
 interface ExportViewProps {
   email: string;
@@ -21,7 +21,11 @@ interface ExportViewProps {
   folders: FolderView[];
   prefs: LightwardenPrefs;
   hasPreviewChanges: boolean;
+  previewWelcomeImage: string | null;
+  hasRemembered2fa: boolean;
   onUpdatePrefs: (patch: PartialPrefs) => void;
+  onSetPreviewWelcomeImage: (dataUrl: string | null) => void;
+  onForgetRemembered2fa: () => void;
   onResetPrefs: () => void;
   onVerifyMasterPassword: (password: string) => boolean;
   onCopy: (text: string, label: string, sensitive?: boolean) => void;
@@ -44,7 +48,11 @@ export function ExportView({
   folders,
   prefs,
   hasPreviewChanges,
+  previewWelcomeImage,
+  hasRemembered2fa,
   onUpdatePrefs,
+  onSetPreviewWelcomeImage,
+  onForgetRemembered2fa,
   onResetPrefs,
   onVerifyMasterPassword,
   onCopy,
@@ -53,10 +61,65 @@ export function ExportView({
   const [confirmExport, setConfirmExport] = useState(false);
   const [exportPassword, setExportPassword] = useState("");
   const [exportError, setExportError] = useState<string | null>(null);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const welcomeInputRef = useRef<HTMLInputElement>(null);
   const exportableCount = ciphers.filter(
     (c) => !c.deletedDate && !c.organizationId && c.viewPassword !== false,
   ).length;
   const activeCount = ciphers.filter((c) => !c.deletedDate).length;
+
+  const handleSelectWelcomeImage = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setImageError("Choose an image file (WebP, PNG, or JPEG).");
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setImageError("Image must be 10 MB or smaller.");
+      return;
+    }
+    setImageError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string" && reader.result.startsWith("data:image/")) {
+        onSetPreviewWelcomeImage(reader.result);
+        if (!prefs.welcomeImage) {
+          onUpdatePrefs({ welcomeImage: "./welcome.webp" });
+        }
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleDownloadWelcomeWebp = () => {
+    if (!previewWelcomeImage) return;
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth || 1200;
+      canvas.height = img.naturalHeight || 1200;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0);
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) return;
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "lightwarden-welcome.webp";
+          a.click();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        },
+        "image/webp",
+        0.9,
+      );
+    };
+    img.src = previewWelcomeImage;
+  };
 
   const handleDownloadJson = (e: Event) => {
     e.preventDefault();
@@ -290,14 +353,63 @@ export function ExportView({
               type="checkbox"
               className="lw-checkbox"
               checked={Boolean(prefs.welcomeImage)}
-              onChange={(e) =>
-                onUpdatePrefs({
-                  welcomeImage: (e.target as HTMLInputElement).checked ? "./welcome.webp" : "",
-                })
-              }
+              onChange={(e) => {
+                const checked = (e.target as HTMLInputElement).checked;
+                onUpdatePrefs({ welcomeImage: checked ? "./welcome.webp" : "" });
+                if (!checked) onSetPreviewWelcomeImage(null);
+              }}
             />
             Show split-screen login artwork
           </label>
+
+          {Boolean(prefs.welcomeImage) && (
+            <div className="field">
+              <label>Preview custom login image (lock vault to test)</label>
+              <input
+                ref={welcomeInputRef}
+                type="file"
+                accept="image/*"
+                className="sr-only-input"
+                onChange={handleSelectWelcomeImage}
+              />
+              <div className="welcome-preview-row">
+                {previewWelcomeImage && (
+                  <img
+                    src={previewWelcomeImage}
+                    alt="Custom login preview"
+                    className="welcome-preview-thumb"
+                  />
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => welcomeInputRef.current?.click()}
+                >
+                  <IconUpload size={14} />
+                  {previewWelcomeImage ? "Change Preview Image" : "Upload Preview Image…"}
+                </button>
+                {previewWelcomeImage && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={handleDownloadWelcomeWebp}
+                    >
+                      <IconDownload size={14} /> Save lightwarden-welcome.webp
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => onSetPreviewWelcomeImage(null)}
+                    >
+                      <IconX size={14} /> Clear
+                    </button>
+                  </>
+                )}
+              </div>
+              {imageError && <span className="muted">{imageError}</span>}
+            </div>
+          )}
 
           <div className="detail-actions">
             <button
@@ -314,6 +426,16 @@ export function ExportView({
             >
               <IconCopy size={15} /> Copy JSON
             </button>
+            {hasPreviewChanges && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={onLockNow}
+                title="Lock vault while keeping your live preview color & image active"
+              >
+                <IconLock size={14} /> Lock &amp; Preview Login
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -400,6 +522,19 @@ export function ExportView({
             <div className="kv-value mono">@bitwarden/sdk-internal ({sdkVersion})</div>
           </div>
         </div>
+        {hasRemembered2fa && (
+          <div className="kv-row">
+            <div className="kv-left">
+              <div className="kv-label">Remembered 2FA Device</div>
+              <div className="kv-value">Active on this browser (30-day token)</div>
+            </div>
+            <div className="kv-actions">
+              <button type="button" className="btn btn-sm" onClick={onForgetRemembered2fa}>
+                Forget Device
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

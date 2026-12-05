@@ -74,7 +74,7 @@ Settings in the Config Generator preview in-session only (nothing is saved to br
 ## Security Model
 
 - **Zero custom cryptography:** All crypto runs inside `@bitwarden/sdk-internal` WASM with strict KDF parameter validation.
-- **In-memory keys & tokens:** Session tokens and decrypted vault data live strictly in RAM (never `localStorage`, `sessionStorage`, or cookies), with wall-clock auto-lock (survives sleep), `pagehide`/BFCache lock, and clipboard auto-clear.
+- **In-memory keys & tokens:** Session tokens and decrypted vault data live strictly in RAM (never `localStorage`, `sessionStorage`, or cookies), with wall-clock auto-lock (survives sleep), `pagehide`/BFCache lock, and clipboard auto-clear. *(If you explicitly check "Remember this device (30 days)" during 2FA, only Vaultwarden's opaque `TwoFactorToken` + device UUID are saved locally — master password and vault decryption keys are never stored.)*
 - **Strict CSP:** `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; form-action 'none'; frame-src 'none'; worker-src 'none'` + `Referrer-Policy: no-referrer`, zero inline scripts/styles, zero external CDNs.
 - **Automated Upstream Tracking:** Daily Dependabot checks (Docker digests, Actions SHAs, npm with 3-day cooldown) plus [upstream-sync.yml](./.github/workflows/upstream-sync.yml) tracking new `dani-garcia/vaultwarden` and `@bitwarden/sdk-internal` releases with pre-merge hardened E2E verification.
 
@@ -88,18 +88,18 @@ Every release is an **Immutable GitHub Release** anchoring `lightwarden-web-vaul
 gh attestation verify oci://ghcr.io/aeharding/lightwarden@sha256:<digest> \
   --repo aeharding/lightwarden \
   --signer-workflow aeharding/lightwarden/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.1 \
+  --source-ref refs/tags/v0.1.2 \
   --deny-self-hosted-runners
 ```
 
 ### Verify the immutable release & web-vault tarball
 
 ```bash
-gh release verify v0.1.1 -R aeharding/lightwarden
+gh release verify v0.1.2 -R aeharding/lightwarden
 gh attestation verify lightwarden-web-vault.tar.gz \
   --repo aeharding/lightwarden \
   --signer-workflow aeharding/lightwarden/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.1 \
+  --source-ref refs/tags/v0.1.2 \
   --deny-self-hosted-runners
 ```
 

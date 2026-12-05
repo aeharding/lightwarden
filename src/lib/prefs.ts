@@ -76,6 +76,8 @@ export const BUILT_IN_PREFS: LightwardenPrefs = {
 };
 
 const EMAIL_STORAGE_KEY = "lightwarden.email.v1";
+const DEVICE_ID_STORAGE_KEY = "lightwarden.device.v1";
+const REMEMBER_2FA_STORAGE_KEY = "lightwarden.2fa.v1";
 
 function clampInt(val: unknown, min: number, max: number): number | undefined {
   if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
@@ -180,13 +182,30 @@ export function mergePrefs(
   };
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 1500,
+): Promise<Response> {
+  if (typeof AbortController === "undefined") {
+    return fetch(url, init);
+  }
+  const ctrl = new AbortController();
+  const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
 export async function loadInstanceConfig(
   url = "./config.json",
   customWelcomeUrl = "./custom-welcome.webp",
 ): Promise<PartialPrefs> {
   let cfg: PartialPrefs = {};
   try {
-    const res = await fetch(url, { cache: "no-cache" });
+    const res = await fetchWithTimeout(url, { cache: "no-cache" });
     if (res.ok) {
       const json = (await res.json()) as unknown;
       cfg = sanitizePartialPrefs(json);
@@ -199,7 +218,7 @@ export async function loadInstanceConfig(
   // in lightwarden.json, detect it automatically via the /web-vault/custom-welcome.webp symlink.
   if (cfg.welcomeImage === undefined) {
     try {
-      const imgRes = await fetch(customWelcomeUrl, { method: "HEAD", cache: "no-cache" });
+      const imgRes = await fetchWithTimeout(customWelcomeUrl, { method: "HEAD", cache: "no-cache" });
       if (imgRes.ok) {
         cfg.welcomeImage = customWelcomeUrl;
       }
@@ -209,6 +228,17 @@ export async function loadInstanceConfig(
   }
 
   return cfg;
+}
+
+export function applyDocumentPrefs(prefs: LightwardenPrefs, effectiveTheme: "dark" | "light"): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.setAttribute("data-theme", effectiveTheme);
+  root.setAttribute("data-accent", isCustomAccent(prefs.accent) ? "custom" : prefs.accent);
+  applyCustomAccentTheme(prefs.accent);
+  root.setAttribute("data-density", prefs.density);
+  root.setAttribute("data-mnemonics", prefs.showMnemonics ? "on" : "off");
+  document.title = prefs.instanceName;
 }
 
 export function loadRememberedEmail(): string {
@@ -225,6 +255,86 @@ export function saveRememberedEmail(email: string | null): void {
     else window.localStorage.setItem(EMAIL_STORAGE_KEY, email.trim().toLowerCase());
   } catch {
     // ignore
+  }
+}
+
+export function loadPersistentDeviceId(): string | null {
+  try {
+    const id = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    return id && /^[0-9a-f-]{16,64}$/i.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePersistentDeviceId(deviceId: string | null): void {
+  try {
+    if (!deviceId) window.localStorage.removeItem(DEVICE_ID_STORAGE_KEY);
+    else window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, deviceId);
+  } catch {
+    // ignore
+  }
+}
+
+function readTwoFactorMap(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(REMEMBER_2FA_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.length > 0 && v.length < 4096) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeTwoFactorMap(map: Record<string, string>): void {
+  try {
+    if (Object.keys(map).length === 0) {
+      window.localStorage.removeItem(REMEMBER_2FA_STORAGE_KEY);
+      window.localStorage.removeItem(DEVICE_ID_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(REMEMBER_2FA_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Loads the opaque Vaultwarden 30-day TwoFactorToken for a specific account email
+ * (only present if the user explicitly checked "Remember this device" during 2FA).
+ */
+export function loadRememberedTwoFactorToken(email: string): string | null {
+  const key = email.trim().toLowerCase();
+  if (!key) return null;
+  return readTwoFactorMap()[key] ?? null;
+}
+
+export function saveRememberedTwoFactorToken(email: string, token: string): void {
+  const key = email.trim().toLowerCase();
+  if (!key || !token) return;
+  const map = readTwoFactorMap();
+  map[key] = token;
+  writeTwoFactorMap(map);
+}
+
+export function clearRememberedTwoFactorToken(email?: string): void {
+  if (!email) {
+    writeTwoFactorMap({});
+    return;
+  }
+  const key = email.trim().toLowerCase();
+  const map = readTwoFactorMap();
+  if (key in map) {
+    delete map[key];
+    writeTwoFactorMap(map);
   }
 }
 

@@ -21,10 +21,10 @@ import {
 } from "./hooks/useVaultSession";
 import { getCipherAvatar } from "./lib/avatar";
 import {
-  applyCustomAccentTheme,
-  isCustomAccent,
-  loadInstanceConfig,
+  applyDocumentPrefs,
+  clearRememberedTwoFactorToken,
   loadRememberedEmail,
+  loadRememberedTwoFactorToken,
   mergePrefs,
   resolveEffectiveTheme,
   saveRememberedEmail,
@@ -53,9 +53,15 @@ const TOOL_NAV = [
   { kind: "settings", label: "Config & Export", Icon: IconDownload },
 ] as const;
 
-export function App() {
-  const [instanceDefaults, setInstanceDefaults] = useState<PartialPrefs>({});
+export function App({
+  initialInstanceConfig = {},
+}: {
+  initialInstanceConfig?: PartialPrefs;
+}) {
+  const [instanceDefaults] = useState<PartialPrefs>(initialInstanceConfig);
   const [previewOverrides, setPreviewOverrides] = useState<PartialPrefs>({});
+  const [previewWelcomeImage, setPreviewWelcomeImage] = useState<string | null>(null);
+  const [remember2faTick, setRemember2faTick] = useState(0);
   const [systemTick, setSystemTick] = useState(0);
   const [nav, setNav] = useState<NavFilter>({ kind: "all" });
   const [search, setSearch] = useState("");
@@ -88,28 +94,17 @@ export function App() {
   );
 
   useEffect(() => {
-    let active = true;
-    void loadInstanceConfig().then((cfg) => {
-      if (active) setInstanceDefaults(cfg);
-    });
     const mq = window.matchMedia?.("(prefers-color-scheme: light)");
     const onChange = () => setSystemTick((n) => n + 1);
     mq?.addEventListener?.("change", onChange);
     return () => {
-      active = false;
       mq?.removeEventListener?.("change", onChange);
     };
   }, []);
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.setAttribute("data-theme", effectiveTheme);
-    root.setAttribute("data-accent", isCustomAccent(prefs.accent) ? "custom" : prefs.accent);
-    applyCustomAccentTheme(prefs.accent);
-    root.setAttribute("data-density", prefs.density);
-    root.setAttribute("data-mnemonics", prefs.showMnemonics ? "on" : "off");
-    document.title = prefs.instanceName;
-  }, [effectiveTheme, prefs.accent, prefs.density, prefs.showMnemonics, prefs.instanceName]);
+    applyDocumentPrefs(prefs, effectiveTheme);
+  }, [effectiveTheme, prefs]);
 
   const updatePrefs = useCallback((patch: PartialPrefs) => {
     setPreviewOverrides((prev) => ({
@@ -131,6 +126,7 @@ export function App() {
 
   const resetPrefs = useCallback(() => {
     setPreviewOverrides({});
+    setPreviewWelcomeImage(null);
     showToast("Preview reset to instance config");
   }, []);
 
@@ -365,7 +361,7 @@ export function App() {
       <>
         <LoginView
           instanceName={prefs.instanceName}
-          welcomeImage={prefs.welcomeImage}
+          welcomeImage={previewWelcomeImage ?? prefs.welcomeImage}
           initialEmail={prefs.rememberEmail ? loadRememberedEmail() : ""}
           theme={effectiveTheme}
           onToggleTheme={toggleTheme}
@@ -694,8 +690,21 @@ export function App() {
               ciphers={session.vault.ciphers}
               folders={session.vault.folders}
               prefs={prefs}
-              hasPreviewChanges={Object.keys(previewOverrides).length > 0}
+              hasPreviewChanges={
+                Object.keys(previewOverrides).length > 0 || previewWelcomeImage !== null
+              }
+              previewWelcomeImage={previewWelcomeImage}
+              hasRemembered2fa={
+                remember2faTick >= 0 &&
+                Boolean(loadRememberedTwoFactorToken(session.vault.profile.email))
+              }
               onUpdatePrefs={updatePrefs}
+              onSetPreviewWelcomeImage={setPreviewWelcomeImage}
+              onForgetRemembered2fa={() => {
+                clearRememberedTwoFactorToken(session.vault.profile.email);
+                setRemember2faTick((n) => n + 1);
+                showToast("Forgot remembered 2FA on this browser");
+              }}
               onResetPrefs={resetPrefs}
               onVerifyMasterPassword={(pw) => session.crypto.verifyMasterPassword(pw)}
               onCopy={copyToClipboard}

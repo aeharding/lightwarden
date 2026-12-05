@@ -351,6 +351,7 @@ export async function createMockVaultwardenServer({
   managed.free();
 
   const validTokens = new Set();
+  const remembered2faByDevice = new Map();
 
   const requireAuth = (req, res) => {
     const auth = req.headers.authorization || "";
@@ -406,8 +407,13 @@ export async function createMockVaultwardenServer({
           });
         }
 
+        let issuedTwoFactorToken;
         if (require2faCode) {
           const provided = form.get("twoFactorToken");
+          const provider = form.get("twoFactorProvider");
+          const deviceId = form.get("deviceIdentifier") || "";
+          const remember = form.get("twoFactorRemember") === "1";
+
           if (!provided) {
             return sendJson(res, 400, {
               error: "invalid_grant",
@@ -415,11 +421,27 @@ export async function createMockVaultwardenServer({
               TwoFactorProviders2: { "0": null },
             });
           }
-          if (provided !== require2faCode) {
-            return sendJson(res, 400, {
-              error: "invalid_grant",
-              error_description: "Invalid two-factor verification code.",
-            });
+
+          if (provider === "5") {
+            const expectedRemember = remembered2faByDevice.get(deviceId);
+            if (!expectedRemember || provided !== expectedRemember) {
+              return sendJson(res, 400, {
+                error: "invalid_grant",
+                error_description: "Two factor required.",
+                TwoFactorProviders2: { "0": null },
+              });
+            }
+          } else {
+            if (provided !== require2faCode) {
+              return sendJson(res, 400, {
+                error: "invalid_grant",
+                error_description: "Invalid two-factor verification code.",
+              });
+            }
+            if (remember && deviceId) {
+              issuedTwoFactorToken = crypto.randomBytes(24).toString("hex");
+              remembered2faByDevice.set(deviceId, issuedTwoFactorToken);
+            }
           }
         }
 
@@ -431,6 +453,7 @@ export async function createMockVaultwardenServer({
           expires_in: 3600,
           token_type: "Bearer",
           refresh_token: refresh,
+          ...(issuedTwoFactorToken ? { TwoFactorToken: issuedTwoFactorToken } : {}),
           Key: encUserKey,
           PrivateKey: encPrivKey,
           Kdf: preloginData.kdf,
