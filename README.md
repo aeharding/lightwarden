@@ -85,9 +85,10 @@ gh attestation verify oci://ghcr.io/aeharding/lightwarden:slim \
   --owner aeharding
 ```
 
-### Verify the web-vault tarball
+### Verify the web-vault tarball & immutable release
 
 ```bash
+gh release verify v0.1.0 -R aeharding/lightwarden
 gh attestation verify lightwarden-web-vault.tar.gz \
   --owner aeharding
 ```

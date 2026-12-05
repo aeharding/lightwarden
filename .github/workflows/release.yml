@@ -97,21 +97,18 @@ jobs:
             release-artifacts/lightwarden-web-vault.tar.gz
             release-artifacts/SHA256SUMS
 
-      - name: Publish GitHub Release
+      - name: Create draft GitHub Release (immutable-ready)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-artifacts/lightwarden-web-vault.tar.gz release-artifacts/SHA256SUMS --clobber
-          else
-            gh release create "$TAG" \
-              release-artifacts/lightwarden-web-vault.tar.gz \
-              release-artifacts/SHA256SUMS \
-              --title "Lightwarden $TAG" \
-              --generate-notes
-          fi
+          gh release create "$TAG" \
+            release-artifacts/lightwarden-web-vault.tar.gz \
+            release-artifacts/SHA256SUMS \
+            --draft \
+            --title "Lightwarden $TAG" \
+            --generate-notes
 
   containers:
     name: Multi-Arch Containers (${{ matrix.variant }})
@@ -190,3 +187,17 @@ jobs:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+
+  publish-release:
+    name: Finalize Immutable GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [web-vault, containers]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish & lock immutable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false
