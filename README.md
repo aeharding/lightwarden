@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/logo-feather-vault.png" width="96" alt="Lightwarden" />
+  <img src="./public/favicon.svg" width="88" height="88" alt="Lightwarden" />
 </p>
 
 <h1 align="center">Lightwarden</h1>
