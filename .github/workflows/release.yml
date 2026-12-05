@@ -82,10 +82,11 @@ jobs:
               cd /tmp
               npm ci --no-audit --no-fund
               npm run build
+              chmod -R u=rwX,go=rX /tmp/dist
               cp -a /tmp/dist/. /out/
             '
-          chmod -R u=rwX,go=rX out-dist
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            --mode='u+rwX,go+rX,go-w' \
             -cf - -C out-dist . | gzip -n -9 > release-artifacts/lightwarden-web-vault.tar.gz
           (cd release-artifacts && sha256sum lightwarden-web-vault.tar.gz > SHA256SUMS)
           cat release-artifacts/SHA256SUMS
@@ -163,6 +164,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
           tags: ${{ matrix.tags }}
 
       - name: Build & push multi-arch reproducible image
