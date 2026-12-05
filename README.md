@@ -22,12 +22,11 @@ Official `vaultwarden/server:alpine` ships Bitwarden's full Angular web vault (~
 
 **Lightwarden** keeps the **100% unmodified Vaultwarden binary** on the backend (so all official Bitwarden mobile, desktop, browser, and CLI clients work unchanged) and replaces `/web-vault` with a fast Preact UI backed by `@bitwarden/sdk-internal` (Bitwarden's official Rust crypto compiled to WebAssembly).
 
-| Artifact | Compressed | Extracted (Disk / Flash) |
+| Container Image | Compressed | Extracted (Disk / Flash) |
 | --- | ---: | ---: |
 | Official `vaultwarden/server:alpine` | ~63.3 MiB | ~226–305 MB |
 | `ghcr.io/aeharding/lightwarden:latest` (`FROM scratch`) | ~20.0 MiB | ~51.5 MB |
 | **`ghcr.io/aeharding/lightwarden:slim`** (`FROM scratch` + UPX) | **~12.9 MiB** | **~13.3 MiB** |
-| Standalone `/web-vault` tarball (`lightwarden-web-vault.tar.gz`) | **~3.5 MiB** | **~3.6 MiB** |
 
 Multi-arch images are published for `linux/amd64`, `linux/arm64`, and `linux/arm/v7` (small enough to run on constrained flash devices like a MikroTik router).
 
@@ -48,7 +47,7 @@ Or use [docker-compose.slim.yml](./docker-compose.slim.yml) (`slim`) / [docker-c
 
 ### Drop into an existing Vaultwarden instance
 
-Download `lightwarden-web-vault.tar.gz` from [Releases](https://github.com/aeharding/lightwarden/releases), extract it, and point `WEB_VAULT_FOLDER` at the directory.
+Download `lightwarden-web-vault.tar.gz` (**~3.5 MiB** vs ~162 MB for the official Angular `web-vault`) from [Releases](https://github.com/aeharding/lightwarden/releases), extract it, and point `WEB_VAULT_FOLDER` at the directory.
 
 ## Features
 
