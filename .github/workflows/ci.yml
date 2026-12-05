@@ -67,9 +67,10 @@ jobs:
 
       - name: Run hardened real Vaultwarden E2E (read-only + cap_drop ALL + /data symlink)
         run: |
-          DATA_DIR=$(mktemp -d)
-          chmod 0700 "$DATA_DIR"
-          echo '{"instanceName":"CI Symlink Vault","accent":"#8b5cf6"}' > "$DATA_DIR/lightwarden.json"
+          DATA_VOL=$(docker volume create)
+          docker run --rm -v "$DATA_VOL:/data" \
+            node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb \
+            sh -ec 'echo "{\"instanceName\":\"CI Symlink Vault\",\"accent\":\"#8b5cf6\"}" > /data/lightwarden.json && chmod 0700 /data'
           docker run -d --name lw-ci-slim \
             --read-only \
             --tmpfs /tmp \
@@ -77,7 +78,7 @@ jobs:
             --cap-add=NET_BIND_SERVICE \
             --security-opt=no-new-privileges:true \
             -p 127.0.0.1:8791:80 \
-            -v "$DATA_DIR:/data" \
+            -v "$DATA_VOL:/data" \
             -e SIGNUPS_ALLOWED=true \
             -e I_REALLY_WANT_VOLATILE_STORAGE=true \
             lightwarden:ci-slim
@@ -90,12 +91,22 @@ jobs:
             -p 127.0.0.1:8792:80 \
             -e I_REALLY_WANT_VOLATILE_STORAGE=true \
             lightwarden:ci-standard
-          trap 'docker rm -f lw-ci-slim lw-ci-std >/dev/null 2>&1 || true; rm -rf "$DATA_DIR"' EXIT
+          trap 'docker rm -f lw-ci-slim lw-ci-std >/dev/null 2>&1 || true; docker volume rm "$DATA_VOL" >/dev/null 2>&1 || true' EXIT
           for port in 8791 8792; do
+            READY=false
             for i in $(seq 1 20); do
-              curl -fsS "http://127.0.0.1:${port}/alive" >/dev/null && break
+              if curl -fsS "http://127.0.0.1:${port}/alive" >/dev/null; then
+                READY=true
+                break
+              fi
               sleep 0.5
             done
+            if [ "$READY" != "true" ]; then
+              echo "Container on port ${port} failed to become ready:"
+              docker logs lw-ci-slim || true
+              docker logs lw-ci-std || true
+              exit 1
+            fi
           done
           # Verify standard target serves /alive and clean 404 when /data/lightwarden.json is absent
           curl -fsS http://127.0.0.1:8792/alive >/dev/null
