@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@bitwarden/sdk-internal": "0.2.0-main.1293",
-    "preact": "^10.25.4"
+    "preact": "^11.2.0"
   },
   "devDependencies": {
     "typescript": "^5.8.2",
