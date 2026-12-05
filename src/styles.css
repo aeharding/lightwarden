@@ -2696,6 +2696,21 @@ input[type="checkbox"]:disabled,
   overflow: hidden;
 }
 
+@keyframes lw-card-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.auth-card {
+  animation: lw-card-enter 280ms ease-out both;
+}
+
 .auth-welcome-frame {
   position: relative;
   flex: 1;
@@ -2704,7 +2719,9 @@ input[type="checkbox"]:disabled,
   border-radius: 32px;
   overflow: hidden;
   border: 1px solid var(--border);
-  background: var(--bg-card);
+  background:
+    radial-gradient(80% 70% at 30% 25%, var(--ice-soft), transparent 72%),
+    var(--bg-card);
   box-shadow: var(--shadow-md);
 }
 
@@ -2715,6 +2732,31 @@ input[type="checkbox"]:disabled,
   height: 100%;
   object-fit: cover;
   display: block;
+  opacity: 0;
+  transform: scale(1.04);
+  filter: blur(12px);
+  transition:
+    opacity 380ms ease-out,
+    transform 480ms ease-out,
+    filter 420ms ease-out;
+  will-change: opacity, transform, filter;
+}
+
+.auth-welcome-img.is-loaded {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auth-card {
+    animation: none;
+  }
+  .auth-welcome-img {
+    transform: none;
+    filter: none;
+    transition: opacity 160ms ease;
+  }
 }
 
 @media (max-width: 900px) {

@@ -207,6 +207,23 @@ export function App({
 
   const isToolView = nav.kind === "health" || nav.kind === "generator" || nav.kind === "settings";
 
+  // Keep the selected item scrolled into view whenever selectedId changes (e.g. via Cmd/Ctrl+K or Vault Health)
+  useEffect(() => {
+    if (!selectedId || isToolView) return;
+    const raf = requestAnimationFrame(() => {
+      const container = listRef.current;
+      if (!container) return;
+      const rows = container.querySelectorAll<HTMLElement>("[data-cipher-id]");
+      for (const row of rows) {
+        if (row.dataset.cipherId === selectedId) {
+          row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+          break;
+        }
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [selectedId, isToolView, filteredIds.length]);
+
   useKeyboardNav({
     enabled: Boolean(session),
     modalOpen: paletteOpen || editorState.open || folderModal !== null,
@@ -327,6 +344,7 @@ export function App({
 
   const handleOpenCipher = useCallback((id: string) => {
     setNav({ kind: "all" });
+    setSearch("");
     setSelectedId(id);
   }, []);
 

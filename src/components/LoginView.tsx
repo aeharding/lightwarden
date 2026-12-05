@@ -49,6 +49,8 @@ export function LoginView({
   const [emailSent, setEmailSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [welcomeFailed, setWelcomeFailed] = useState(false);
+  const [welcomeLoaded, setWelcomeLoaded] = useState(false);
+  const welcomeImgRef = useRef<HTMLImageElement>(null);
   const autoTriggeredWebAuthnRef = useRef<TwoFactorChallenge | null>(null);
 
   useEffect(() => {
@@ -57,6 +59,19 @@ export function LoginView({
 
   useEffect(() => {
     setWelcomeFailed(false);
+    setWelcomeLoaded(false);
+    let raf1 = 0;
+    let raf2 = 0;
+    const img = welcomeImgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setWelcomeLoaded(true));
+      });
+    }
+    return () => {
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
   }, [welcomeImage]);
 
   const isInsecureHttp =
@@ -383,9 +398,13 @@ export function LoginView({
         <div className="auth-welcome-pane" aria-hidden="true">
           <div className="auth-welcome-frame">
             <img
+              ref={welcomeImgRef}
+              key={welcomeImage}
               src={welcomeImage}
               alt=""
-              className="auth-welcome-img"
+              decoding="async"
+              className={`auth-welcome-img ${welcomeLoaded ? "is-loaded" : ""}`}
+              onLoad={() => setWelcomeLoaded(true)}
               onError={() => setWelcomeFailed(true)}
             />
           </div>

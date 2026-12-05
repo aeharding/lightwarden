@@ -88,18 +88,18 @@ Every release is an **Immutable GitHub Release** anchoring `lightwarden-web-vaul
 gh attestation verify oci://ghcr.io/aeharding/lightwarden@sha256:<digest> \
   --repo aeharding/lightwarden \
   --signer-workflow aeharding/lightwarden/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.2 \
+  --source-ref refs/tags/v0.1.3 \
   --deny-self-hosted-runners
 ```
 
 ### Verify the immutable release & web-vault tarball
 
 ```bash
-gh release verify v0.1.2 -R aeharding/lightwarden
+gh release verify v0.1.3 -R aeharding/lightwarden
 gh attestation verify lightwarden-web-vault.tar.gz \
   --repo aeharding/lightwarden \
   --signer-workflow aeharding/lightwarden/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.2 \
+  --source-ref refs/tags/v0.1.3 \
   --deny-self-hosted-runners
 ```
 

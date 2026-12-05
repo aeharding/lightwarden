@@ -203,9 +203,12 @@ export async function loadInstanceConfig(
   url = "./config.json",
   customWelcomeUrl = "./custom-welcome.webp",
 ): Promise<PartialPrefs> {
+  const bust = `t=${Date.now()}`;
+  const withBust = (u: string) => `${u}${u.includes("?") ? "&" : "?"}${bust}`;
+
   let cfg: PartialPrefs = {};
   try {
-    const res = await fetchWithTimeout(url, { cache: "no-cache" });
+    const res = await fetchWithTimeout(withBust(url), { cache: "no-store" });
     if (res.ok) {
       const json = (await res.json()) as unknown;
       cfg = sanitizePartialPrefs(json);
@@ -218,9 +221,12 @@ export async function loadInstanceConfig(
   // in lightwarden.json, detect it automatically via the /web-vault/custom-welcome.webp symlink.
   if (cfg.welcomeImage === undefined) {
     try {
-      const imgRes = await fetchWithTimeout(customWelcomeUrl, { method: "HEAD", cache: "no-cache" });
+      const imgRes = await fetchWithTimeout(withBust(customWelcomeUrl), {
+        method: "HEAD",
+        cache: "no-store",
+      });
       if (imgRes.ok) {
-        cfg.welcomeImage = customWelcomeUrl;
+        cfg.welcomeImage = withBust(customWelcomeUrl);
       }
     } catch {
       // Fall back to bundled ./welcome.webp
