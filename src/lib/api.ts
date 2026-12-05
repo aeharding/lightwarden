@@ -31,14 +31,14 @@ function generateUuidV4(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+let cachedDeviceId: string | null = null;
+
 function getDeviceIdentifier(): string {
-  // Stable per-tab in-memory UUID (never persisted to localStorage)
-  const key = "__lightwarden_device_id";
-  const win = globalThis as unknown as Record<string, string | undefined>;
-  if (!win[key]) {
-    win[key] = generateUuidV4();
+  // Stable per-tab in-memory UUID (never persisted to localStorage or exposed on globalThis)
+  if (!cachedDeviceId) {
+    cachedDeviceId = generateUuidV4();
   }
-  return win[key]!;
+  return cachedDeviceId;
 }
 
 async function parseJsonSafe(res: Response): Promise<unknown> {
@@ -104,7 +104,7 @@ export async function sendTwoFactorEmail(params: {
 }): Promise<void> {
   const res = await fetch(`${params.baseUrl ?? ""}/api/two-factor/send-email-login`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: { ...CLIENT_HEADERS, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({
       email: params.email.trim().toLowerCase(),
       masterPasswordHash: params.masterPasswordHash,
@@ -197,6 +197,7 @@ export async function refreshAccessToken(
   const res = await fetch(`${baseUrl}/identity/connect/token`, {
     method: "POST",
     headers: {
+      ...CLIENT_HEADERS,
       "Content-Type": "application/x-www-form-urlencoded",
       Accept: "application/json",
     },
@@ -303,11 +304,56 @@ export function serializeCipherForVaultwarden(
     passwordHistory: encrypted.passwordHistory ?? null,
   };
 
+  // CRITICAL: When upgrading a legacy cipher (no original key) that already has attachments
+  // to a new per-cipher key, Vaultwarden MUST receive re-encrypted attachment metadata
+  // (`attachments2`) or all existing attachments become permanently undecryptable.
+  const hadKey = typeof originalRaw?.key === "string" && originalRaw.key.length > 0;
+  const hasNewKey = typeof encrypted.key === "string" && encrypted.key.length > 0;
+  const rawAtts = Array.isArray(originalRaw?.attachments)
+    ? (originalRaw.attachments as Array<Record<string, unknown>>)
+    : [];
+  if (!hadKey && hasNewKey && rawAtts.length > 0) {
+    const hasLegacyV1Attachment = rawAtts.some((a) => !a || typeof a.key !== "string" || !a.key);
+    if (hasLegacyV1Attachment) {
+      throw new Error(
+        "This legacy item has v1 attachments that cannot be safely re-keyed in place. Download and re-upload attachments before editing.",
+      );
+    }
+    const encAtts = Array.isArray(encrypted.attachments) ? encrypted.attachments : [];
+    const attachments2: Record<string, { fileName: string; key: string }> = {};
+    for (const att of encAtts) {
+      if (att.id && att.fileName && att.key) {
+        attachments2[att.id] = { fileName: att.fileName, key: att.key };
+      }
+    }
+    if (Object.keys(attachments2).length !== rawAtts.length) {
+      throw new Error("Refusing to re-key item: attachment metadata mismatch.");
+    }
+    payload.attachments2 = attachments2;
+  }
+
   if (originalRaw?.revisionDate && typeof originalRaw.revisionDate === "string") {
     payload.lastKnownRevisionDate = originalRaw.revisionDate;
   }
 
   return payload;
+}
+
+/**
+ * Updates folder and favorite metadata via PUT /api/ciphers/{id}/partial without
+ * re-encrypting or re-keying the cipher (safe for legacy and read-only org ciphers).
+ */
+export function updateCipherPartial(
+  accessToken: string,
+  id: string,
+  partial: { folderId: string | null; favorite: boolean },
+  baseUrl = "",
+): Promise<void> {
+  return apiRequest(`/api/ciphers/${encodeURIComponent(id)}/partial`, accessToken, {
+    method: "PUT",
+    body: partial,
+    baseUrl,
+  });
 }
 
 export function createCipher(
@@ -449,6 +495,28 @@ export interface CreateAttachmentSlotResponse {
  * 1) POST /api/ciphers/{id}/attachment/v2 (creates slot with encrypted filename & key)
  * 2) POST /api/ciphers/{id}/attachment/{attachmentId} (multipart encrypted bytes)
  */
+/**
+ * Resolves a server-supplied attachment URL against the active vault origin and
+ * verifies strict origin equality before ever attaching a Bearer token.
+ */
+export function resolveVaultAttachmentUrl(
+  rawUrl: string,
+  baseUrl = "",
+): { url: string; sameOrigin: boolean } {
+  const originBase = baseUrl || (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
+  const expectedOrigin = new URL(originBase).origin;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) throw new Error("Empty attachment URL");
+  const parsed = new URL(trimmed, expectedOrigin);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Disallowed attachment URL scheme: ${parsed.protocol}`);
+  }
+  return {
+    url: parsed.href,
+    sameOrigin: parsed.origin === expectedOrigin,
+  };
+}
+
 export async function uploadAttachment(
   accessToken: string,
   cipherId: string,
@@ -474,19 +542,19 @@ export async function uploadAttachment(
   dataCopy.set(payload.encryptedData);
   form.append("data", new Blob([dataCopy.buffer], { type: "application/octet-stream" }), "attachment");
 
-  const uploadPath =
+  const rawUploadUrl =
     slot.fileUploadType === 0 || !slot.url
-      ? `${baseUrl}/api/ciphers/${encodeURIComponent(cipherId)}/attachment/${encodeURIComponent(slot.attachmentId)}`
-      : slot.url.startsWith("http")
-        ? slot.url
-        : `${baseUrl}${slot.url}`;
+      ? `/api/ciphers/${encodeURIComponent(cipherId)}/attachment/${encodeURIComponent(slot.attachmentId)}`
+      : slot.url;
+  const target = resolveVaultAttachmentUrl(rawUploadUrl, baseUrl);
+  const uploadHeaders: Record<string, string> = {};
+  if (target.sameOrigin) {
+    Object.assign(uploadHeaders, CLIENT_HEADERS, { Authorization: `Bearer ${accessToken}` });
+  }
 
-  const uploadRes = await fetch(uploadPath, {
+  const uploadRes = await fetch(target.url, {
     method: "POST",
-    headers: {
-      ...CLIENT_HEADERS,
-      Authorization: `Bearer ${accessToken}`,
-    },
+    headers: uploadHeaders,
     body: form,
   });
 
@@ -527,14 +595,10 @@ export async function downloadAttachmentBytes(
     if (!downloadUrl) throw err;
   }
 
-  const resolvedUrl = downloadUrl.startsWith("http")
-    ? downloadUrl
-    : `${baseUrl}${downloadUrl.startsWith("/") ? "" : "/"}${downloadUrl}`;
-
-  const sameOriginPrefix = baseUrl || (typeof window !== "undefined" ? window.location.origin : "");
-  const res = await fetch(resolvedUrl, {
-    headers: sameOriginPrefix && resolvedUrl.startsWith(sameOriginPrefix)
-      ? { Authorization: `Bearer ${accessToken}` }
+  const target = resolveVaultAttachmentUrl(downloadUrl, baseUrl);
+  const res = await fetch(target.url, {
+    headers: target.sameOrigin
+      ? { ...CLIENT_HEADERS, Authorization: `Bearer ${accessToken}` }
       : undefined,
   });
   if (!res.ok) {

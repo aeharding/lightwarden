@@ -58,7 +58,9 @@ function isLocalOrPrivateHost(hostname: string): boolean {
 }
 
 export function analyzeVaultHealth(ciphers: CipherView[]): VaultHealthReport {
-  const activeLogins = ciphers.filter((c) => c.type === 1 && !c.deletedDate);
+  const activeLogins = ciphers.filter(
+    (c) => c.type === 1 && !c.deletedDate && c.viewPassword !== false,
+  );
 
   // 1. Reused passwords
   const byPassword = new Map<string, CipherView[]>();

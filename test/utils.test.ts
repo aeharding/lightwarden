@@ -261,4 +261,66 @@ test("Instance config merge: built-in <- /data/lightwarden.json <- live preview 
   assert.equal(sanitizePartialPrefs({ accent: "#8B5CF6" }).accent, "#8b5cf6");
   assert.equal(sanitizePartialPrefs({ accent: "#xyz123" }).accent, undefined);
   assert.equal(sanitizePartialPrefs({ accent: "#123456; color: red" }).accent, undefined);
+
+  // Protocol-relative & path-traversal welcomeImage paths are rejected
+  assert.equal(sanitizePartialPrefs({ welcomeImage: "//evil.example/a.webp" }).welcomeImage, undefined);
+  assert.equal(sanitizePartialPrefs({ welcomeImage: "/../data/rsa_key.pem" }).welcomeImage, undefined);
+  assert.equal(sanitizePartialPrefs({ welcomeImage: "./foo\\bar.webp" }).welcomeImage, undefined);
+  assert.equal(sanitizePartialPrefs({ welcomeImage: "" }).welcomeImage, "");
+});
+
+import { resolveVaultAttachmentUrl, serializeCipherForVaultwarden } from "../src/lib/api.ts";
+import { buildBitwardenJsonExport, sanitizeFilename } from "../src/lib/export.ts";
+
+test("Security invariants: attachment URL origin check, Bidi filename sanitization, export policy, legacy re-key", () => {
+  // 1. Strict origin equality prevents origin-prefix & protocol-relative Bearer leakage
+  const same = resolveVaultAttachmentUrl("/attachments/c1/a1", "https://vault.example.com");
+  assert.equal(same.sameOrigin, true);
+  assert.equal(same.url, "https://vault.example.com/attachments/c1/a1");
+
+  const prefixBypass = resolveVaultAttachmentUrl(
+    "https://vault.example.com.attacker.com/steal",
+    "https://vault.example.com",
+  );
+  assert.equal(prefixBypass.sameOrigin, false);
+
+  const protoRel = resolveVaultAttachmentUrl("//attacker.example/steal", "https://vault.example.com");
+  assert.equal(protoRel.sameOrigin, false);
+
+  assert.throws(() => resolveVaultAttachmentUrl("javascript:alert(1)", "https://vault.example.com"));
+
+  // 2. Bidi RLO override & path separators stripped from filenames
+  assert.equal(sanitizeFilename("invoice_\u202efdp.exe"), "invoice_fdp.exe");
+  assert.equal(sanitizeFilename("../../.ssh/id_ed25519"), "_.._.ssh_id_ed25519");
+  assert.equal(sanitizeFilename("\u0000\u202e"), "attachment");
+
+  // 3. Export excludes org items & viewPassword === false items
+  const exp = JSON.parse(
+    buildBitwardenJsonExport([], [
+      { id: "1", name: "Personal", type: 1, viewPassword: true } as CipherView,
+      { id: "2", name: "Org Secret", type: 1, organizationId: "org-1", viewPassword: true } as CipherView,
+      { id: "3", name: "Hidden PW", type: 1, viewPassword: false } as CipherView,
+    ]),
+  );
+  assert.deepEqual(exp.items.map((i: { id: string }) => i.id), ["1"]);
+
+  // 4. Legacy cipher re-key includes attachments2 for v2 attachments and fails closed for v1 attachments
+  const rekeyed = serializeCipherForVaultwarden(
+    {
+      type: 1,
+      key: "2.newkey",
+      attachments: [{ id: "a1", fileName: "2.encname", key: "2.attkey" }],
+    } as never,
+    "user-1",
+    { key: null, attachments: [{ id: "a1", fileName: "2.oldname", key: "2.oldattkey" }] },
+  );
+  assert.deepEqual(rekeyed.attachments2, { a1: { fileName: "2.encname", key: "2.attkey" } });
+
+  assert.throws(() =>
+    serializeCipherForVaultwarden(
+      { type: 1, key: "2.newkey", attachments: [{ id: "a1", fileName: "2.encname" }] } as never,
+      "user-1",
+      { key: null, attachments: [{ id: "a1", fileName: "2.oldname", key: null }] },
+    ),
+  );
 });

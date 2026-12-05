@@ -192,7 +192,15 @@ function CopyableRow({
 function safeHref(uri?: string | null): string | undefined {
   if (!uri) return undefined;
   const trimmed = uri.trim();
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (!/^https?:\/\//i.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname) {
+      return trimmed;
+    }
+  } catch {
+    // malformed URL
+  }
   return undefined;
 }
 
@@ -229,13 +237,22 @@ export function CipherDetail({
   const [showMeta, setShowMeta] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [quickCopied, setQuickCopied] = useState<string | null>(null);
+  const [repromptUnlockedId, setRepromptUnlockedId] = useState<string | null>(null);
+  const [repromptPassword, setRepromptPassword] = useState("");
+  const [repromptError, setRepromptError] = useState<string | null>(null);
   const quickTimerRef = useRef<number | null>(null);
 
-  // Reset inspector toggles and quick-copy feedback whenever the selected cipher changes
+  const canViewPassword = cipher.viewPassword !== false;
+  const needsReprompt = cipher.reprompt === 1 && repromptUnlockedId !== (cipher.id ?? cipher.name);
+
+  // Reset inspector toggles, reprompt unlock, and quick-copy feedback whenever the selected cipher changes
   useEffect(() => {
     setShowMeta(false);
     setShowHistory(false);
     setQuickCopied(null);
+    setRepromptUnlockedId(null);
+    setRepromptPassword("");
+    setRepromptError(null);
     if (quickTimerRef.current) {
       window.clearTimeout(quickTimerRef.current);
       quickTimerRef.current = null;
@@ -406,7 +423,7 @@ export function CipherDetail({
                 >
                   <IconStar filled={cipher.favorite} />
                 </button>
-                {cipher.edit && (
+                {cipher.edit && canViewPassword && !needsReprompt && (
                   <button type="button" className="btn" title="Edit item (E)" onClick={() => onEdit(cipher)}>
                     <IconEdit size={16} /> <span><span className="mnemonic">E</span>dit</span>
                   </button>
@@ -440,9 +457,9 @@ export function CipherDetail({
           </div>
         </div>
 
-        {hasQuickActions && (
+        {hasQuickActions && !needsReprompt && (
           <div className="detail-quickbar">
-            {cipher.type === 1 && cipher.login?.password && (
+            {cipher.type === 1 && cipher.login?.password && canViewPassword && (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -474,7 +491,7 @@ export function CipherDetail({
                 )}
               </button>
             )}
-            {cipher.type === 1 && cipher.login?.totp && (
+            {cipher.type === 1 && cipher.login?.totp && canViewPassword && (
               <button type="button" className="btn" onClick={handleQuickCopyTotp}>
                 {quickCopied === "totp" ? <IconCheck size={16} /> : <IconShield size={16} />}
                 {quickCopied === "totp" ? (
@@ -549,39 +566,96 @@ export function CipherDetail({
         )}
       </div>
 
-      {/* Login fields */}
-      {hasLoginRows && cipher.login && (
+      {/* Master Password Re-prompt gate (reprompt === 1) */}
+      {needsReprompt ? (
         <div className="card">
-          <CopyableRow key={`${cid}-user`} label="Username" value={cipher.login.username} onCopy={onCopy} />
-          <CopyableRow
-            key={`${cid}-pass`}
-            label="Password"
-            value={cipher.login.password}
-            secret
-            mono
-            colorizePassword
-            onCopy={onCopy}
-          />
-          {cipher.login.totp && (
-            <TotpDisplay
-              key={`${cid}-totp`}
-              secret={cipher.login.totp}
-              label={cipher.name}
-              crypto={crypto}
-              onCopy={(v, l) => onCopy(v, l, true)}
-            />
-          )}
-          {(cipher.login.uris ?? []).map((u, idx) => (
-            <CopyableRow
-              key={`${cid}-uri-${idx}-${u.uri ?? ""}`}
-              label={idx === 0 ? "Website" : `Website ${idx + 1}`}
-              value={u.uri}
-              link={safeHref(u.uri)}
-              onCopy={onCopy}
-            />
-          ))}
+          <div className="card-header">Master Password Re-prompt Required</div>
+          <form
+            className="card-body"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (crypto.verifyMasterPassword(repromptPassword)) {
+                setRepromptUnlockedId(cipher.id ?? cipher.name);
+                setRepromptPassword("");
+                setRepromptError(null);
+              } else {
+                setRepromptError("Incorrect master password.");
+              }
+            }}
+          >
+            <p className="muted">
+              This item is protected by Master Password Re-prompt. Re-enter your master password to view, copy, edit, or download attachments.
+            </p>
+            <div className="field">
+              <label htmlFor="reprompt-mpw">Master password</label>
+              <input
+                id="reprompt-mpw"
+                className="input"
+                type="password"
+                autoComplete="current-password"
+                autoFocus
+                value={repromptPassword}
+                onInput={(e) => {
+                  setRepromptPassword((e.target as HTMLInputElement).value);
+                  setRepromptError(null);
+                }}
+                placeholder="Enter master password"
+              />
+              {repromptError && <span className="muted">{repromptError}</span>}
+            </div>
+            <div>
+              <button type="submit" className="btn btn-primary" disabled={!repromptPassword}>
+                <IconKey size={15} /> Unlock Item
+              </button>
+            </div>
+          </form>
         </div>
-      )}
+      ) : (
+        <>
+          {/* Login fields */}
+          {hasLoginRows && cipher.login && (
+            <div className="card">
+              <CopyableRow key={`${cid}-user`} label="Username" value={cipher.login.username} onCopy={onCopy} />
+              {canViewPassword ? (
+                <CopyableRow
+                  key={`${cid}-pass`}
+                  label="Password"
+                  value={cipher.login.password}
+                  secret
+                  mono
+                  colorizePassword
+                  onCopy={onCopy}
+                />
+              ) : (
+                cipher.login.password && (
+                  <div className="kv-row">
+                    <div className="kv-left">
+                      <div className="kv-label">Password</div>
+                      <div className="kv-value muted">Hidden by organization policy</div>
+                    </div>
+                  </div>
+                )
+              )}
+              {cipher.login.totp && canViewPassword && (
+                <TotpDisplay
+                  key={`${cid}-totp`}
+                  secret={cipher.login.totp}
+                  label={cipher.name}
+                  crypto={crypto}
+                  onCopy={(v, l) => onCopy(v, l, true)}
+                />
+              )}
+              {(cipher.login.uris ?? []).map((u, idx) => (
+                <CopyableRow
+                  key={`${cid}-uri-${idx}-${u.uri ?? ""}`}
+                  label={idx === 0 ? "Website" : `Website ${idx + 1}`}
+                  value={u.uri}
+                  link={safeHref(u.uri)}
+                  onCopy={onCopy}
+                />
+              ))}
+            </div>
+          )}
 
       {/* Passkeys */}
       {cipher.login?.fido2Credentials && cipher.login.fido2Credentials.length > 0 && (
@@ -647,7 +721,12 @@ export function CipherDetail({
       {/* Notes */}
       {cipher.notes && (
         <div className="card">
-          <CopyableRow key={`${cid}-notes`} label="Notes" value={cipher.notes} onCopy={onCopy} />
+          <CopyableRow
+            key={`${cid}-notes`}
+            label="Notes"
+            value={cipher.notes}
+            onCopy={(v, l) => onCopy(v, l, cipher.type === 2)}
+          />
         </div>
       )}
 
@@ -679,6 +758,16 @@ export function CipherDetail({
                 />
               );
             }
+            if (f.type === 1 && !canViewPassword) {
+              return (
+                <div className="kv-row" key={`${cid}-field-${idx}-${f.name ?? ""}`}>
+                  <div className="kv-left">
+                    <div className="kv-label">{fieldLabel}</div>
+                    <div className="kv-value muted">Hidden by organization policy</div>
+                  </div>
+                </div>
+              );
+            }
             return (
               <CopyableRow
                 key={`${cid}-field-${idx}-${f.name ?? ""}`}
@@ -705,7 +794,7 @@ export function CipherDetail({
       )}
 
       {/* Password History (web power feature) */}
-      {cipher.passwordHistory && cipher.passwordHistory.length > 0 && (
+      {canViewPassword && cipher.passwordHistory && cipher.passwordHistory.length > 0 && (
         <div className="card">
           <div className="card-header">
             <span>Password History ({cipher.passwordHistory.length})</span>
@@ -730,6 +819,8 @@ export function CipherDetail({
               />
             ))}
         </div>
+      )}
+        </>
       )}
 
       {/* Safe Metadata Inspector (web power feature) */}

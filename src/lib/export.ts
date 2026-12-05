@@ -1,7 +1,21 @@
 import type { CipherView, FolderView } from "./types";
 
 /**
+ * Strips Unicode Bidi overrides, ASCII control characters, path separators,
+ * and leading dots from attachment filenames before rendering or downloading.
+ */
+export function sanitizeFilename(raw?: string | null): string {
+  const cleaned = (raw ?? "")
+    .replace(/[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/[/\\]+/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  return cleaned || "attachment";
+}
+
+/**
  * Produces an official Bitwarden-compatible unencrypted JSON export structure.
+ * Excludes trashed items, organization items, and items with viewPassword === false.
  */
 export function buildBitwardenJsonExport(
   folders: FolderView[],
@@ -16,7 +30,7 @@ export function buildBitwardenJsonExport(
         name: f.name,
       })),
     items: ciphers
-      .filter((c) => !c.deletedDate)
+      .filter((c) => !c.deletedDate && !c.organizationId && c.viewPassword !== false)
       .map((c) => ({
         id: c.id,
         organizationId: c.organizationId ?? null,

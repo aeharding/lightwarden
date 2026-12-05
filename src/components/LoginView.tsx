@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { isWebAuthnSupported, runWebAuthnAssertion } from "../lib/webauthn";
 import type { TwoFactorChallenge } from "../lib/types";
 import { FeatherVaultLogo } from "./FeatherVaultLogo";
@@ -47,6 +47,7 @@ export function LoginView({
   const [emailSent, setEmailSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [welcomeFailed, setWelcomeFailed] = useState(false);
+  const autoTriggeredWebAuthnRef = useRef<TwoFactorChallenge | null>(null);
 
   useEffect(() => {
     if (initialEmail && !email) setEmail(initialEmail);
@@ -67,12 +68,20 @@ export function LoginView({
     setBusy(true);
     try {
       const assertionJson = await runWebAuthnAssertion(activeChallenge.providersData["7"]);
-      await onAuthenticate({
+      const nextChallenge = await onAuthenticate({
         email: email.trim(),
         password,
         twoFactorProvider: 7,
         twoFactorToken: assertionJson,
       });
+      if (nextChallenge) {
+        autoTriggeredWebAuthnRef.current = nextChallenge;
+        setChallenge(nextChallenge);
+        setError(
+          nextChallenge.errorDescription ||
+            "Hardware security key verification failed. Tap Use Security Key to retry.",
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Hardware security key verification failed.");
     } finally {
@@ -81,7 +90,13 @@ export function LoginView({
   };
 
   useEffect(() => {
-    if (challenge && selectedProvider === 7 && isWebAuthnSupported()) {
+    if (
+      challenge &&
+      selectedProvider === 7 &&
+      isWebAuthnSupported() &&
+      autoTriggeredWebAuthnRef.current !== challenge
+    ) {
+      autoTriggeredWebAuthnRef.current = challenge;
       void triggerWebAuthn(challenge);
     }
   }, [challenge, selectedProvider]);
@@ -131,6 +146,11 @@ export function LoginView({
         twoFactorProvider: challenge ? selectedProvider : undefined,
       });
       if (nextChallenge) {
+        const wasChallenged = Boolean(challenge);
+        if (wasChallenged) {
+          autoTriggeredWebAuthnRef.current = nextChallenge;
+          setError(nextChallenge.errorDescription || "Invalid verification code. Please try again.");
+        }
         setChallenge(nextChallenge);
         const preferred =
           PROVIDER_PRIORITY.find(
@@ -139,7 +159,7 @@ export function LoginView({
           PROVIDER_PRIORITY.find((p) => nextChallenge.providers.includes(p)) ??
           nextChallenge.providers[0] ??
           0;
-        setSelectedProvider(preferred);
+        setSelectedProvider(wasChallenged ? selectedProvider : preferred);
         setTwoFactorToken("");
         setEmailSent(false);
       }

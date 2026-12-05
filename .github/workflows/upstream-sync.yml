@@ -1,0 +1,150 @@
+name: Upstream Tracker
+
+on:
+  schedule:
+    # Daily at 09:00 UTC
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-tracker
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    name: Check Vaultwarden & Bitwarden SDK Upstream Updates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Check upstream Vaultwarden & @bitwarden/sdk-internal versions
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CHANGED=false
+          SUMMARY=""
+
+          # 1. Check latest Vaultwarden release & multi-arch alpine OCI index digest
+          CURRENT_VW=$(grep -oE 'vaultwarden/server:[0-9]+\.[0-9]+\.[0-9]+-alpine@sha256:[a-f0-9]{64}' Dockerfile | head -n1)
+          CURRENT_VW_VER=$(echo "$CURRENT_VW" | sed -E 's|vaultwarden/server:([0-9]+\.[0-9]+\.[0-9]+)-alpine.*|\1|')
+          LATEST_VW_TAG=$(gh api repos/dani-garcia/vaultwarden/releases/latest --jq '.tag_name')
+          LATEST_VW_VER="${LATEST_VW_TAG#v}"
+
+          DOCKER_TOK=$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:vaultwarden/server:pull" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).token)')
+          LATEST_VW_DIGEST=$(curl -fsSI \
+            -H "Authorization: Bearer ${DOCKER_TOK}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
+            "https://registry-1.docker.io/v2/vaultwarden/server/manifests/${LATEST_VW_VER}-alpine" \
+            | awk -F': ' 'tolower($1)=="docker-content-digest"{gsub(/\r/,"",$2); print $2}' || true)
+
+          if [ -n "$LATEST_VW_DIGEST" ]; then
+            TARGET_VW="vaultwarden/server:${LATEST_VW_VER}-alpine@${LATEST_VW_DIGEST}"
+            if [ "$TARGET_VW" != "$CURRENT_VW" ]; then
+              sed -i "s|${CURRENT_VW}|${TARGET_VW}|g" Dockerfile
+              sed -i "s|Vaultwarden ${CURRENT_VW_VER}|Vaultwarden ${LATEST_VW_VER}|g" Dockerfile README.md
+              CHANGED=true
+              SUMMARY="${SUMMARY}- **Vaultwarden**: \`${CURRENT_VW_VER}\` -> \`${LATEST_VW_VER}\` (\`${LATEST_VW_DIGEST}\`) — https://github.com/dani-garcia/vaultwarden/releases/tag/${LATEST_VW_TAG}"$'\n'
+            fi
+          fi
+
+          # 2. Check latest @bitwarden/sdk-internal on npm
+          CURRENT_SDK=$(node -p 'require("./package.json").dependencies["@bitwarden/sdk-internal"]')
+          LATEST_SDK=$(npm view @bitwarden/sdk-internal version)
+          if [ -n "$LATEST_SDK" ] && [ "$LATEST_SDK" != "$CURRENT_SDK" ]; then
+            npm install --save-exact --ignore-scripts "@bitwarden/sdk-internal@${LATEST_SDK}"
+            CHANGED=true
+            SUMMARY="${SUMMARY}- **@bitwarden/sdk-internal**: \`${CURRENT_SDK}\` -> \`${LATEST_SDK}\`"$'\n'
+          fi
+
+          echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
+          {
+            echo "summary<<EOF"
+            printf "%s" "$SUMMARY"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run full verification & real Vaultwarden E2E on upstream update
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          npm test
+
+      - name: Setup Docker Buildx
+        if: steps.check.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build slim image & run hardened E2E on upstream update
+        if: steps.check.outputs.changed == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          target: slim
+          load: true
+          tags: lightwarden:upstream-check
+
+      - name: Run real Vaultwarden E2E against updated upstream
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          docker run -d --name lw-upstream-e2e \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop=ALL \
+            --cap-add=NET_BIND_SERVICE \
+            --security-opt=no-new-privileges:true \
+            -p 127.0.0.1:8791:80 \
+            -e SIGNUPS_ALLOWED=true \
+            -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+            lightwarden:upstream-check
+          trap 'docker rm -f lw-upstream-e2e >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8791/alive >/dev/null && break
+            sleep 0.5
+          done
+          E2E_BASE_URL=http://127.0.0.1:8791 npm run test:real-vw
+
+      - name: Open or update upstream tracking PR
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUMMARY: ${{ steps.check.outputs.summary }}
+        run: |
+          BRANCH="chore/upstream-update"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add Dockerfile README.md package.json package-lock.json
+          git commit -m "chore(upstream): bump Vaultwarden / Bitwarden SDK"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force-with-lease origin "$BRANCH"
+          BODY=$(cat <<EOF
+          Automated upstream update (pre-verified with \`npm test\` and hardened real Vaultwarden E2E):
+
+          ${SUMMARY}
+          Merge when ready, then tag the next immutable release (\`vX.Y.Z\`).
+          EOF
+          )
+          if gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
+            PR_NUM=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+            gh pr edit "$PR_NUM" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" \
+              --title "chore(upstream): update Vaultwarden / Bitwarden SDK" \
+              --body "$BODY"
+          fi

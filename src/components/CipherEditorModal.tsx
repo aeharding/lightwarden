@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { VaultCryptoSession } from "../lib/sdk";
 import { evaluatePasswordStrength } from "../lib/strength";
 import type { CipherView, FolderView } from "../lib/types";
-import { IconPlus, IconSparkles, IconX } from "./Icons";
+import { IconEye, IconEyeOff, IconPlus, IconSparkles, IconX } from "./Icons";
 
 interface CipherEditorModalProps {
   initial?: CipherView | null;
@@ -42,6 +42,7 @@ export function CipherEditorModal({
   // Login fields
   const [username, setUsername] = useState(initial?.login?.username ?? "");
   const [password, setPassword] = useState(initial?.login?.password ?? "");
+  const [showPass, setShowPass] = useState(false);
   const [totp, setTotp] = useState(initial?.login?.totp ?? "");
   const [urisText, setUrisText] = useState(
     (initial?.login?.uris ?? [])
@@ -395,12 +396,26 @@ export function CipherEditorModal({
                     <input
                       id="ed-pass"
                       className="input mono"
-                      type="text"
+                      type={showPass ? "text" : ("password" as "text")}
+                      autoComplete="new-password"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellcheck={false}
                       value={password}
                       placeholder="Enter or generate password"
                       onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
                       disabled={busy}
                     />
+                    <button
+                      type="button"
+                      className="btn btn-icon"
+                      title={showPass ? "Hide password" : "Show password"}
+                      aria-label={showPass ? "Hide password" : "Show password"}
+                      onClick={() => setShowPass((v) => !v)}
+                      disabled={busy}
+                    >
+                      {showPass ? <IconEyeOff size={16} /> : <IconEye size={16} />}
+                    </button>
                     <button
                       type="button"
                       className="btn"
@@ -428,6 +443,10 @@ export function CipherEditorModal({
                   <input
                     id="ed-totp"
                     className="input mono"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellcheck={false}
                     value={totp}
                     placeholder="JBSWY3DPEHPK3PXP"
                     onInput={(e) => setTotp((e.target as HTMLInputElement).value)}
@@ -478,6 +497,10 @@ export function CipherEditorModal({
                   <input
                     id="ed-num"
                     className="input mono"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellcheck={false}
                     value={cardNumber}
                     onInput={(e) => setCardNumber((e.target as HTMLInputElement).value)}
                     disabled={busy}
@@ -512,6 +535,11 @@ export function CipherEditorModal({
                   <input
                     id="ed-cvv"
                     className="input mono"
+                    type="password"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellcheck={false}
                     value={cardCode}
                     onInput={(e) => setCardCode((e.target as HTMLInputElement).value)}
                     disabled={busy}
@@ -637,6 +665,8 @@ export function CipherEditorModal({
               <textarea
                 id="ed-notes"
                 className="textarea"
+                autoComplete="off"
+                spellcheck={false}
                 value={notes}
                 placeholder="Optional notes…"
                 onInput={(e) => setNotes((e.target as HTMLTextAreaElement).value)}
@@ -689,7 +719,11 @@ export function CipherEditorModal({
                   ) : (
                     <input
                       className={`input ${f.type === 1 ? "mono" : ""}`}
-                      type="text"
+                      type={f.type === 1 ? ("password" as "text") : "text"}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellcheck={false}
                       placeholder={f.type === 1 ? "Hidden value" : "Value"}
                       aria-label="Custom field value"
                       value={f.value}

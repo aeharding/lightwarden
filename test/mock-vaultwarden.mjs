@@ -529,6 +529,24 @@ export async function createMockVaultwardenServer({
         return sendJson(res, 200, created);
       }
 
+      // Partial cipher update (favorite / folderId)
+      const partialMatch = /^\/api\/ciphers\/([^/]+)\/partial$/.exec(pathname);
+      if (method === "PUT" && partialMatch) {
+        if (!requireAuth(req, res)) return;
+        const id = decodeURIComponent(partialMatch[1]);
+        const existing = ciphers.get(id);
+        if (!existing) return sendJson(res, 404, { message: "Cipher not found" });
+        const body = JSON.parse(await readBody(req));
+        const updated = {
+          ...existing,
+          folderId: body.folderId ?? null,
+          favorite: Boolean(body.favorite),
+          revisionDate: new Date().toISOString(),
+        };
+        ciphers.set(id, updated);
+        return sendJson(res, 200, updated);
+      }
+
       // Attachment v2 slot creation
       const attV2Match = /^\/api\/ciphers\/([^/]+)\/attachment\/v2$/.exec(pathname);
       if (method === "POST" && attV2Match) {

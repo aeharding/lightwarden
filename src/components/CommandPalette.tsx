@@ -159,7 +159,7 @@ export function CommandPalette({
                     <div className="cipher-row-sub">{cipherPaletteSubtitle(c)}</div>
                   </div>
                 </button>
-                {(c.login?.password || canCopyTotp) && (
+                {c.viewPassword !== false && c.reprompt !== 1 && (c.login?.password || canCopyTotp) && (
                   <div className="kv-actions">
                     {c.login?.password && (
                       <button

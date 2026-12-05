@@ -9,17 +9,59 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   verify:
-    name: Verify Build & Real Vaultwarden E2E
+    name: Verify Build & Hardened Real Vaultwarden E2E
     runs-on: ubuntu-latest
+    outputs:
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_stable_tag: ${{ steps.meta.outputs.is_stable_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      created_rfc3339: ${{ steps.meta.outputs.created_rfc3339 }}
+      image_name: ${{ steps.meta.outputs.image_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute release metadata & deterministic timestamps
+        id: meta
+        env:
+          REPO_FULL: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+        run: |
+          EPOCH=$(git log -1 --pretty=%ct)
+          CREATED=$(date -u -d "@${EPOCH}" +%Y-%m-%dT%H:%M:%SZ)
+          IMAGE_LOWER=$(printf '%s' "$REPO_FULL" | tr '[:upper:]' '[:lower:]')
+          IS_TAG=false
+          IS_STABLE=false
+          IS_PRE=false
+          if [[ "$REF_FULL" == refs/tags/v* ]]; then
+            IS_TAG=true
+            if [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              IS_STABLE=true
+            else
+              IS_PRE=true
+            fi
+          fi
+          {
+            echo "is_tag=${IS_TAG}"
+            echo "is_stable_tag=${IS_STABLE}"
+            echo "is_prerelease=${IS_PRE}"
+            echo "source_date_epoch=${EPOCH}"
+            echo "created_rfc3339=${CREATED}"
+            echo "image_name=${IMAGE_LOWER}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -27,9 +69,9 @@ jobs:
           node-version: "26"
           cache: npm
 
-      - name: Install, build & test
+      - name: Install, build & test (scripts disabled)
         run: |
-          npm ci --no-audit --no-fund
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run build
           npm test
 
@@ -40,19 +82,26 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: Dockerfile.slim
+          file: Dockerfile
+          target: slim
           load: true
           tags: lightwarden:release-check
 
-      - name: Run real Vaultwarden E2E
+      - name: Run hardened real Vaultwarden E2E
         run: |
-          docker run -d --name lw-rel-e2e -p 127.0.0.1:8791:80 \
+          docker run -d --name lw-rel-e2e \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop=ALL \
+            --cap-add=NET_BIND_SERVICE \
+            --security-opt=no-new-privileges:true \
+            -p 127.0.0.1:8791:80 \
             -e SIGNUPS_ALLOWED=true \
             -e I_REALLY_WANT_VOLATILE_STORAGE=true \
             lightwarden:release-check
           trap 'docker rm -f lw-rel-e2e >/dev/null 2>&1 || true' EXIT
           for i in $(seq 1 20); do
-            curl -fsS http://127.0.0.1:8791/ >/dev/null && break
+            curl -fsS http://127.0.0.1:8791/alive >/dev/null && break
             sleep 0.5
           done
           E2E_BASE_URL=http://127.0.0.1:8791 npm run test:real-vw
@@ -62,89 +111,61 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Build deterministic web-vault tarball
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build deterministic web-vault tarball (pinned Alpine Dockerfile target)
         run: |
-          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
-          mkdir -p out-dist release-artifacts
-          docker run --rm \
-            -v "$PWD:/src:ro" \
-            -v "$PWD/out-dist:/out" \
-            node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb \
-            sh -ec '
-              cp -r /src/package.json /src/package-lock.json /src/index.html /src/tsconfig.json /src/vite.config.ts /src/public /src/src /tmp/
-              cd /tmp
-              npm ci --no-audit --no-fund
-              npm run build
-              chmod -R u=rwX,go=rX /tmp/dist
-              cp -a /tmp/dist/. /out/
-            '
-          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-            --mode='u+rwX,go+rX,go-w' \
-            -cf - -C out-dist . | gzip -n -9 > release-artifacts/lightwarden-web-vault.tar.gz
+          mkdir -p release-artifacts
+          docker buildx build --target web-vault-tarball \
+            --build-arg SOURCE_DATE_EPOCH="${{ needs.verify.outputs.source_date_epoch }}" \
+            --output type=local,dest=release-artifacts .
           (cd release-artifacts && sha256sum lightwarden-web-vault.tar.gz > SHA256SUMS)
           cat release-artifacts/SHA256SUMS
 
       - name: Attest build provenance (web-vault tarball)
+        if: needs.verify.outputs.is_tag == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             release-artifacts/lightwarden-web-vault.tar.gz
             release-artifacts/SHA256SUMS
 
-      - name: Create draft GitHub Release (immutable-ready)
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" \
-            release-artifacts/lightwarden-web-vault.tar.gz \
-            release-artifacts/SHA256SUMS \
-            --draft \
-            --title "Lightwarden $TAG" \
-            --generate-notes
+      - name: Upload web-vault release artifacts
+        if: needs.verify.outputs.is_tag == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-vault-release-artifacts
+          path: |
+            release-artifacts/lightwarden-web-vault.tar.gz
+            release-artifacts/SHA256SUMS
+          retention-days: 1
 
-  containers:
-    name: Multi-Arch Containers (${{ matrix.variant }})
+  containers-slim:
+    name: Multi-Arch Container (slim)
     needs: verify
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: slim
-            dockerfile: Dockerfile.slim
-            tags: |
-              type=raw,value=slim,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-              type=semver,pattern={{version}}-slim
-              type=semver,pattern={{major}}.{{minor}}-slim
-              type=sha,prefix=sha-,suffix=-slim
-          - variant: standard
-            dockerfile: Dockerfile
-            tags: |
-              type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-              type=semver,pattern={{version}}
-              type=semver,pattern={{major}}.{{minor}}
-              type=sha,prefix=sha-
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Compute SOURCE_DATE_EPOCH
-        id: epoch
-        run: echo "value=$(git log -1 --pretty=%ct)" >> "$GITHUB_OUTPUT"
+        with:
+          persist-credentials: false
 
       - name: Setup QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -153,6 +174,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GHCR
+        if: needs.verify.outputs.is_tag == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -163,44 +185,194 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ env.REGISTRY }}/${{ needs.verify.outputs.image_name }}
           flavor: |
             latest=false
-          tags: ${{ matrix.tags }}
+          labels: |
+            org.opencontainers.image.created=${{ needs.verify.outputs.created_rfc3339 }}
+          tags: |
+            type=raw,value=slim,enable=${{ needs.verify.outputs.is_stable_tag == 'true' }}
+            type=semver,pattern={{version}}-slim
+            type=semver,pattern={{major}}.{{minor}}-slim,enable=${{ needs.verify.outputs.is_stable_tag == 'true' }}
+            type=sha,prefix=sha-,suffix=-slim
 
-      - name: Build & push multi-arch reproducible image
+      - name: Build & push multi-arch reproducible image (slim)
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.verify.outputs.source_date_epoch }}
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
+          file: Dockerfile
+          target: slim
           platforms: linux/amd64,linux/arm64,linux/arm/v7
-          push: true
+          push: ${{ needs.verify.outputs.is_tag == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            SOURCE_DATE_EPOCH=${{ steps.epoch.outputs.value }}
-          outputs: type=image,rewrite-timestamp=true
+            SOURCE_DATE_EPOCH=${{ needs.verify.outputs.source_date_epoch }}
+          outputs: ${{ needs.verify.outputs.is_tag == 'true' && 'type=image,push=true,rewrite-timestamp=true' || '' }}
           provenance: mode=max
           sbom: true
 
-      - name: Attest build provenance (OCI image)
+      - name: Attest build provenance (slim OCI image)
+        if: needs.verify.outputs.is_tag == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-name: ${{ env.REGISTRY }}/${{ needs.verify.outputs.image_name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  containers-standard:
+    name: Multi-Arch Container (standard)
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GHCR
+        if: needs.verify.outputs.is_tag == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.verify.outputs.image_name }}
+          flavor: |
+            latest=false
+          labels: |
+            org.opencontainers.image.created=${{ needs.verify.outputs.created_rfc3339 }}
+          tags: |
+            type=raw,value=latest,enable=${{ needs.verify.outputs.is_stable_tag == 'true' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.verify.outputs.is_stable_tag == 'true' }}
+            type=sha,prefix=sha-
+
+      - name: Build & push multi-arch reproducible image (standard)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.verify.outputs.source_date_epoch }}
+        with:
+          context: .
+          file: Dockerfile
+          target: standard
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: ${{ needs.verify.outputs.is_tag == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            SOURCE_DATE_EPOCH=${{ needs.verify.outputs.source_date_epoch }}
+          outputs: ${{ needs.verify.outputs.is_tag == 'true' && 'type=image,push=true,rewrite-timestamp=true' || '' }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Attest build provenance (standard OCI image)
+        if: needs.verify.outputs.is_tag == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ needs.verify.outputs.image_name }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
   publish-release:
-    name: Finalize Immutable GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [web-vault, containers]
+    name: Anchor Digests & Finalize Immutable Release
+    if: needs.verify.outputs.is_tag == 'true'
+    needs: [verify, web-vault, containers-slim, containers-standard]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - name: Publish & lock immutable release
+      - name: Download verified web-vault artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-vault-release-artifacts
+          path: release-artifacts
+
+      - name: Verify tarball checksum & anchor OCI image digests
+        env:
+          IMAGE_BASE: ${{ env.REGISTRY }}/${{ needs.verify.outputs.image_name }}
+          SLIM_DIGEST: ${{ needs.containers-slim.outputs.digest }}
+          STD_DIGEST: ${{ needs.containers-standard.outputs.digest }}
+        run: |
+          (cd release-artifacts && sha256sum -c SHA256SUMS)
+          {
+            echo "slim     ${IMAGE_BASE}@${SLIM_DIGEST}"
+            echo "standard ${IMAGE_BASE}@${STD_DIGEST}"
+          } > release-artifacts/IMAGE_DIGESTS.txt
+          cat release-artifacts/IMAGE_DIGESTS.txt
+
+      - name: Attest IMAGE_DIGESTS.txt
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-artifacts/IMAGE_DIGESTS.txt
+
+      - name: Create draft release, verify, and publish immutable release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          SLIM_DIGEST: ${{ needs.containers-slim.outputs.digest }}
+          STD_DIGEST: ${{ needs.containers-standard.outputs.digest }}
+          IMAGE_BASE: ${{ env.REGISTRY }}/${{ needs.verify.outputs.image_name }}
         run: |
-          gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false
+          TAG="${GITHUB_REF_NAME}"
+          REPO="${GITHUB_REPOSITORY}"
+          # Clean any stale unpublished draft on retry
+          if gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft' 2>/dev/null | grep -q '^true$'; then
+            gh release delete "$TAG" --repo "$REPO" --yes
+          fi
+          EXTRA_ARGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          NOTES=$(cat <<EOF
+          ### Container Image Digests (multi-arch: \`linux/amd64\`, \`linux/arm64\`, \`linux/arm/v7\`)
+
+          - **slim** (UPX-packed): \`${IMAGE_BASE}@${SLIM_DIGEST}\`
+          - **standard** (unmodified Vaultwarden binary): \`${IMAGE_BASE}@${STD_DIGEST}\`
+
+          Verify with:
+          \`\`\`bash
+          gh attestation verify oci://${IMAGE_BASE}@${SLIM_DIGEST} \\
+            --repo ${REPO} \\
+            --signer-workflow ${REPO}/.github/workflows/release.yml \\
+            --source-ref refs/tags/${TAG} \\
+            --deny-self-hosted-runners
+          \`\`\`
+          EOF
+          )
+          gh release create "$TAG" \
+            release-artifacts/lightwarden-web-vault.tar.gz \
+            release-artifacts/SHA256SUMS \
+            release-artifacts/IMAGE_DIGESTS.txt \
+            --repo "$REPO" \
+            --target "${GITHUB_SHA}" \
+            --draft \
+            --title "Lightwarden $TAG" \
+            --notes "$NOTES" \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}"
+          gh release edit "$TAG" --repo "$REPO" --draft=false

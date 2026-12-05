@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { applyRangeToggle } from "../hooks/useKeyboardNav";
+import { sanitizeFilename } from "../lib/export";
 import type { CipherView } from "../lib/types";
 import { IconCheck, IconDownload, IconPaperclip, IconTrash, IconUpload, IconX } from "./Icons";
 
@@ -247,14 +248,15 @@ export function AttachmentsCard({
             const isChecked = Boolean(att.id && selectedIds.has(att.id));
             const isBusy = busyId === att.id;
             const isDone = doneId === att.id;
-            const ext = fileExtBadge(att.fileName);
+            const safeName = sanitizeFilename(att.fileName);
+            const ext = fileExtBadge(safeName);
             const sizeLabel = formatSize(att);
 
             return (
               <div
                 key={id}
                 className={`kv-row kv-row-copyable att-row ${isChecked ? "att-row-checked" : ""} ${isDone ? "kv-row-copied" : ""}`}
-                title={`Click to download ${att.fileName || "attachment"}`}
+                title={`Click to download ${safeName}`}
                 onClick={(e) => {
                   if ((e.target as HTMLElement | null)?.closest("button, input, label")) return;
                   void handleDownloadOne(att);
@@ -266,7 +268,7 @@ export function AttachmentsCard({
                       type="checkbox"
                       className="lw-checkbox"
                       checked={isChecked}
-                      aria-label={`Select ${att.fileName || "attachment"}`}
+                      aria-label={`Select ${safeName}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleSelect(att.id!, e.shiftKey);
@@ -278,7 +280,7 @@ export function AttachmentsCard({
                 </div>
 
                 <div className="kv-left">
-                  <div className="kv-value">{att.fileName || "Untitled file"}</div>
+                  <div className="kv-value">{safeName}</div>
                   {sizeLabel && <div className="kv-label">{sizeLabel}</div>}
                 </div>
 
@@ -286,8 +288,8 @@ export function AttachmentsCard({
                   <button
                     type="button"
                     className={`btn btn-icon ${isDone ? "btn-copied" : ""}`}
-                    title={`Download ${att.fileName || "file"}`}
-                    aria-label={`Download ${att.fileName || "file"}`}
+                    title={`Download ${safeName}`}
+                    aria-label={`Download ${safeName}`}
                     disabled={isBusy}
                     onClick={() => void handleDownloadOne(att)}
                   >
@@ -297,8 +299,8 @@ export function AttachmentsCard({
                     <button
                       type="button"
                       className="btn btn-icon btn-danger"
-                      title={`Delete ${att.fileName || "file"}`}
-                      aria-label={`Delete ${att.fileName || "file"}`}
+                      title={`Delete ${safeName}`}
+                      aria-label={`Delete ${safeName}`}
                       onClick={() => void onDeleteMany(cipher, [att])}
                     >
                       <IconTrash size={17} />

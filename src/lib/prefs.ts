@@ -92,9 +92,22 @@ export function sanitizePartialPrefs(raw: unknown): PartialPrefs {
   }
   if (typeof obj.welcomeImage === "string") {
     const trimmed = obj.welcomeImage.trim();
-    // Allow relative paths (./welcome.webp, /custom/bg.jpg) or empty string to hide
-    if (trimmed === "" || trimmed.startsWith("./") || trimmed.startsWith("/")) {
-      out.welcomeImage = trimmed;
+    // Allow empty string (to hide) or strict relative/same-origin paths without //, \, or .. traversal
+    if (trimmed === "") {
+      out.welcomeImage = "";
+    } else if (
+      (trimmed.startsWith("./") || (trimmed.startsWith("/") && !trimmed.startsWith("//"))) &&
+      !trimmed.includes("\\") &&
+      !/(^|\/)\.\.(\/|$)/.test(trimmed)
+    ) {
+      try {
+        const parsed = new URL(trimmed, "https://local.invalid");
+        if (parsed.origin === "https://local.invalid") {
+          out.welcomeImage = trimmed;
+        }
+      } catch {
+        // reject malformed URL
+      }
     }
   }
   if (typeof obj.theme === "string" && (VALID_THEMES as readonly string[]).includes(obj.theme)) {

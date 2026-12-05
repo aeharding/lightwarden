@@ -223,13 +223,23 @@ export function App() {
     onLockVault: handleLockNow,
     onSelectCipher: setSelectedId,
     onEditItem: () => {
-      if (selectedCipher && !selectedCipher.deletedDate && selectedCipher.edit) {
+      if (
+        selectedCipher &&
+        !selectedCipher.deletedDate &&
+        selectedCipher.edit &&
+        selectedCipher.viewPassword !== false &&
+        selectedCipher.reprompt !== 1
+      ) {
         setEditorState({ open: true, cipher: selectedCipher });
       }
     },
     onNewItem: () => setEditorState({ open: true, cipher: null }),
     onCopyPassword: () => {
-      if (selectedCipher?.login?.password) {
+      if (
+        selectedCipher?.login?.password &&
+        selectedCipher.viewPassword !== false &&
+        selectedCipher.reprompt !== 1
+      ) {
         copyToClipboard(selectedCipher.login.password, `${selectedCipher.name} password`, true);
       }
     },
@@ -239,7 +249,12 @@ export function App() {
       }
     },
     onCopyTotp: () => {
-      if (selectedCipher?.login?.totp && session) {
+      if (
+        selectedCipher?.login?.totp &&
+        selectedCipher.viewPassword !== false &&
+        selectedCipher.reprompt !== 1 &&
+        session
+      ) {
         try {
           const { code } = session.crypto.generateTotp(selectedCipher.login.totp);
           copyToClipboard(code, `${selectedCipher.name} TOTP code`, true);
@@ -604,7 +619,7 @@ export function App() {
                             <IconUser size={17} />
                           </button>
                         )}
-                        {hasPassword && (
+                        {hasPassword && c.viewPassword !== false && c.reprompt !== 1 && (
                           <button
                             type="button"
                             className="btn btn-icon btn-ghost btn-sm"
@@ -618,7 +633,7 @@ export function App() {
                             <IconKey size={17} />
                           </button>
                         )}
-                        {hasTotp && (
+                        {hasTotp && c.viewPassword !== false && c.reprompt !== 1 && (
                           <button
                             type="button"
                             className="btn btn-icon btn-ghost btn-sm"
@@ -682,6 +697,7 @@ export function App() {
               hasPreviewChanges={Object.keys(previewOverrides).length > 0}
               onUpdatePrefs={updatePrefs}
               onResetPrefs={resetPrefs}
+              onVerifyMasterPassword={(pw) => session.crypto.verifyMasterPassword(pw)}
               onCopy={copyToClipboard}
               onLockNow={handleLockNow}
             />

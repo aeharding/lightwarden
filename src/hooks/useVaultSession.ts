@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import * as api from "../lib/api";
+import { sanitizeFilename } from "../lib/export";
 import {
   buildKdfConfig,
   createVaultCryptoSession,
@@ -155,13 +156,17 @@ async function decryptSyncPayload(
 
 function copyViaExecCommand(text: string): boolean {
   const ta = document.createElement("textarea");
+  ta.className = "sr-only";
   ta.value = text;
   ta.setAttribute("readonly", "");
   document.body.appendChild(ta);
-  ta.select();
-  const ok = document.execCommand("copy");
-  document.body.removeChild(ta);
-  return ok;
+  try {
+    ta.select();
+    return document.execCommand("copy");
+  } finally {
+    ta.value = "";
+    ta.remove();
+  }
 }
 
 export function useVaultSession({
@@ -178,7 +183,10 @@ export function useVaultSession({
   const refreshInFlightRef = useRef<Promise<string> | null>(null);
   const clipTimerRef = useRef<number | null>(null);
   const lastCopiedSecretRef = useRef<string | null>(null);
+  const copyGenRef = useRef(0);
+  const pendingClipClearRef = useRef<string | null>(null);
   const lockTimerRef = useRef<number | null>(null);
+  const lastActivityAtRef = useRef<number>(Date.now());
 
   const onLockRef = useRef(onLock);
   onLockRef.current = onLock;
@@ -193,6 +201,25 @@ export function useVaultSession({
     },
     [],
   );
+
+  const attemptClipboardClear = useCallback(async (expectedSecret: string): Promise<boolean> => {
+    try {
+      if (navigator.clipboard?.readText && navigator.clipboard?.writeText) {
+        const current = await navigator.clipboard.readText();
+        if (current === expectedSecret) {
+          await navigator.clipboard.writeText("");
+        }
+        return true;
+      }
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText("");
+        return true;
+      }
+    } catch {
+      // Document may be unfocused or readText restricted (Safari/Firefox)
+    }
+    return false;
+  }, []);
 
   const clearTimers = useCallback(() => {
     if (clipTimerRef.current) {
@@ -209,53 +236,110 @@ export function useVaultSession({
   const lockVault = useCallback(
     (reason?: string) => {
       const prev = sessionRef.current;
+      const secretToClear = lastCopiedSecretRef.current ?? pendingClipClearRef.current;
       sessionRef.current = null;
       refreshInFlightRef.current = null;
+      copyGenRef.current += 1;
       setSession(null);
       prev?.crypto.destroy();
       clearTimers();
+      if (secretToClear) {
+        pendingClipClearRef.current = null;
+        void attemptClipboardClear(secretToClear);
+      }
       onLockRef.current?.();
       if (reason) showToast(reason);
     },
-    [clearTimers, showToast],
+    [attemptClipboardClear, clearTimers, showToast],
   );
 
-  // Clean up timers and WASM crypto memory on unmount
+  // Clean up timers, WASM crypto memory, and BFCache state on unmount or pagehide
   useEffect(() => {
+    const onPageHide = () => {
+      if (sessionRef.current) {
+        lockVault();
+      }
+    };
+    window.addEventListener("pagehide", onPageHide);
     return () => {
+      window.removeEventListener("pagehide", onPageHide);
       clearTimers();
       sessionRef.current?.crypto.destroy();
       sessionRef.current = null;
     };
-  }, [clearTimers]);
+  }, [clearTimers, lockVault]);
 
-  // Auto-lock inactivity timer (throttled resets avoid high-frequency mousemove churn)
+  // Retry any pending clipboard auto-clear when the tab regains focus
+  useEffect(() => {
+    const retryClear = () => {
+      const pending = pendingClipClearRef.current;
+      if (!pending || document.hidden) return;
+      void attemptClipboardClear(pending).then((done) => {
+        if (done && pendingClipClearRef.current === pending) {
+          pendingClipClearRef.current = null;
+        }
+      });
+    };
+    window.addEventListener("focus", retryClear);
+    document.addEventListener("visibilitychange", retryClear);
+    return () => {
+      window.removeEventListener("focus", retryClear);
+      document.removeEventListener("visibilitychange", retryClear);
+    };
+  }, [attemptClipboardClear]);
+
+  // Wall-clock-enforced auto-lock inactivity timer (survives laptop sleep & frozen tabs)
   const isUnlocked = session !== null;
   useEffect(() => {
     if (!isUnlocked || autoLockMinutes <= 0) return;
 
-    let lastReset = 0;
+    const autoLockMs = autoLockMinutes * 60 * 1000;
+    lastActivityAtRef.current = Date.now();
+    let lastSchedule = 0;
+
     const scheduleLock = (force = false) => {
       const now = Date.now();
-      if (!force && now - lastReset < 1000) return;
-      lastReset = now;
+      if (!force && now - lastActivityAtRef.current >= autoLockMs) {
+        lockVault("Vault locked after inactivity");
+        return;
+      }
+      lastActivityAtRef.current = now;
+      if (!force && now - lastSchedule < 1000) return;
+      lastSchedule = now;
       if (lockTimerRef.current) window.clearTimeout(lockTimerRef.current);
       lockTimerRef.current = window.setTimeout(() => {
+        if (Date.now() - lastActivityAtRef.current >= autoLockMs - 250) {
+          lockVault("Vault locked after inactivity");
+        } else {
+          scheduleLock(true);
+        }
+      }, autoLockMs);
+    };
+
+    const checkElapsed = () => {
+      if (Date.now() - lastActivityAtRef.current >= autoLockMs) {
         lockVault("Vault locked after inactivity");
-      }, autoLockMinutes * 60 * 1000);
+      }
     };
 
     const onActivity = () => scheduleLock(false);
+    const onVisibility = () => {
+      if (!document.hidden) checkElapsed();
+    };
     scheduleLock(true);
 
     const events = ["pointerdown", "keydown", "mousemove"] as const;
     events.forEach((ev) => window.addEventListener(ev, onActivity, { passive: true }));
+    window.addEventListener("focus", checkElapsed);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       if (lockTimerRef.current) {
         window.clearTimeout(lockTimerRef.current);
         lockTimerRef.current = null;
       }
       events.forEach((ev) => window.removeEventListener(ev, onActivity));
+      window.removeEventListener("focus", checkElapsed);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [isUnlocked, autoLockMinutes, lockVault]);
 
@@ -290,60 +374,81 @@ export function useVaultSession({
       );
 
       if (sensitive && clipboardClearSeconds > 0) {
-        lastCopiedSecretRef.current = text;
+        const gen = ++copyGenRef.current;
+        const expectedSecret = text;
+        lastCopiedSecretRef.current = expectedSecret;
+        pendingClipClearRef.current = null;
         if (clipTimerRef.current) window.clearTimeout(clipTimerRef.current);
         clipTimerRef.current = window.setTimeout(async () => {
-          try {
-            const current = await navigator.clipboard?.readText?.();
-            if (current === lastCopiedSecretRef.current) {
-              await navigator.clipboard.writeText("");
-            }
-          } catch {
-            // Clipboard read may be restricted when tab is unfocused
+          if (copyGenRef.current !== gen) return;
+          const cleared = await attemptClipboardClear(expectedSecret);
+          if (copyGenRef.current !== gen) return;
+          if (!cleared) {
+            pendingClipClearRef.current = expectedSecret;
           }
-          lastCopiedSecretRef.current = null;
+          if (lastCopiedSecretRef.current === expectedSecret) {
+            lastCopiedSecretRef.current = null;
+          }
         }, clipboardClearSeconds * 1000);
       }
     },
-    [clipboardClearSeconds, showToast],
+    [attemptClipboardClear, clipboardClearSeconds, showToast],
   );
 
   const runAuthed = useCallback(
     async <T,>(fn: (token: string) => Promise<T>): Promise<T> => {
-      const active = sessionRef.current;
-      if (!active) throw new Error("Vault is locked");
+      const startingSession = sessionRef.current;
+      if (!startingSession) throw new Error("Vault is locked");
       try {
-        return await fn(active.accessToken);
+        return await fn(startingSession.accessToken);
       } catch (err) {
-        const latest = sessionRef.current;
-        if (err instanceof api.ApiError && err.status === 401 && latest?.refreshToken) {
-          if (!refreshInFlightRef.current) {
-            const refreshToken = latest.refreshToken;
-            refreshInFlightRef.current = api
-              .refreshAccessToken(refreshToken)
-              .then((refreshed) => {
-                updateSession((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        accessToken: refreshed.access_token,
-                        refreshToken: refreshed.refresh_token ?? prev.refreshToken,
-                      }
-                    : null,
-                );
-                return refreshed.access_token;
-              })
-              .finally(() => {
-                refreshInFlightRef.current = null;
-              });
-          }
-          const freshToken = await refreshInFlightRef.current;
-          return await fn(freshToken);
+        if (!(err instanceof api.ApiError) || err.status !== 401) {
+          throw err;
         }
-        throw err;
+        if (sessionRef.current !== startingSession) {
+          throw new Error("Vault is locked");
+        }
+        if (!startingSession.refreshToken) {
+          lockVault("Session expired — please sign in again");
+          throw new Error("Session expired — please sign in again");
+        }
+        if (!refreshInFlightRef.current) {
+          const refreshToken = startingSession.refreshToken;
+          refreshInFlightRef.current = api
+            .refreshAccessToken(refreshToken)
+            .then((refreshed) => {
+              if (sessionRef.current !== startingSession) {
+                throw new Error("Vault is locked");
+              }
+              updateSession((prev) =>
+                prev === startingSession
+                  ? {
+                      ...prev,
+                      accessToken: refreshed.access_token,
+                      refreshToken: refreshed.refresh_token ?? prev.refreshToken,
+                    }
+                  : prev,
+              );
+              return refreshed.access_token;
+            })
+            .catch((refreshErr) => {
+              if (sessionRef.current === startingSession) {
+                lockVault("Session expired — please sign in again");
+              }
+              throw refreshErr;
+            })
+            .finally(() => {
+              refreshInFlightRef.current = null;
+            });
+        }
+        const freshToken = await refreshInFlightRef.current;
+        if (!sessionRef.current) {
+          throw new Error("Vault is locked");
+        }
+        return await fn(freshToken);
       }
     },
-    [updateSession],
+    [lockVault, updateSession],
   );
 
   const refreshVault = useCallback(
@@ -409,7 +514,13 @@ export function useVaultSession({
         encryptedPrivateKey: rawSync.profile.privateKey ?? token.PrivateKey ?? null,
       });
 
-      const vault = await decryptSyncPayload(cryptoSession, rawSync);
+      let vault: VaultState;
+      try {
+        vault = await decryptSyncPayload(cryptoSession, rawSync);
+      } catch (err) {
+        cryptoSession.destroy();
+        throw err;
+      }
       sessionRef.current?.crypto.destroy();
       const nextSession: ActiveSession = {
         accessToken: token.access_token,
@@ -450,14 +561,21 @@ export function useVaultSession({
 
   const toggleFavorite = useCallback(
     async (cipher: CipherView) => {
+      if (!cipher.id) return;
       try {
-        const updated: CipherView = { ...structuredClone(cipher), favorite: !cipher.favorite };
-        await saveCipher(updated, false);
+        await runAuthed((tok) =>
+          api.updateCipherPartial(tok, cipher.id!, {
+            folderId: cipher.folderId ?? null,
+            favorite: !cipher.favorite,
+          }),
+        );
+        await refreshVault(true);
+        showToast(cipher.favorite ? "Removed from Favorites" : "Added to Favorites");
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Failed to update favorite");
       }
     },
-    [saveCipher, showToast],
+    [runAuthed, refreshVault, showToast],
   );
 
   const trashCipher = useCallback(
@@ -624,12 +742,17 @@ export function useVaultSession({
         const normalized = raw ? api.normalizeRawCipherForSdk(raw) : undefined;
         for (const file of files) {
           const plainBytes = new Uint8Array(await file.arrayBuffer());
-          const encrypted = await active.crypto.encryptAttachment(
-            cipher,
-            normalized,
-            file.name,
-            plainBytes,
-          );
+          let encrypted: Awaited<ReturnType<VaultCryptoSession["encryptAttachment"]>>;
+          try {
+            encrypted = await active.crypto.encryptAttachment(
+              cipher,
+              normalized,
+              sanitizeFilename(file.name),
+              plainBytes,
+            );
+          } finally {
+            plainBytes.fill(0);
+          }
           await runAuthed((tok) => api.uploadAttachment(tok, cipher.id!, encrypted));
         }
         await refreshVault(true);
@@ -663,15 +786,22 @@ export function useVaultSession({
         );
         const plainBytes = active.crypto.decryptAttachment(normalized, attachment, encryptedBytes);
         const copy = new Uint8Array(plainBytes.byteLength);
-        copy.set(plainBytes);
-        const blob = new Blob([copy.buffer], { type: "application/octet-stream" });
+        let blob: Blob;
+        try {
+          copy.set(plainBytes);
+          blob = new Blob([copy.buffer], { type: "application/octet-stream" });
+        } finally {
+          plainBytes.fill(0);
+          copy.fill(0);
+        }
+        const safeName = sanitizeFilename(attachment.fileName);
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = attachment.fileName || "attachment";
+        a.download = safeName;
         a.click();
         window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-        showToast(`Downloaded "${attachment.fileName || "attachment"}"`);
+        showToast(`Downloaded "${safeName}"`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Failed to download attachment");
       }

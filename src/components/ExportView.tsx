@@ -23,6 +23,7 @@ interface ExportViewProps {
   hasPreviewChanges: boolean;
   onUpdatePrefs: (patch: PartialPrefs) => void;
   onResetPrefs: () => void;
+  onVerifyMasterPassword: (password: string) => boolean;
   onCopy: (text: string, label: string, sensitive?: boolean) => void;
   onLockNow: () => void;
 }
@@ -45,13 +46,24 @@ export function ExportView({
   hasPreviewChanges,
   onUpdatePrefs,
   onResetPrefs,
+  onVerifyMasterPassword,
   onCopy,
   onLockNow,
 }: ExportViewProps) {
   const [confirmExport, setConfirmExport] = useState(false);
+  const [exportPassword, setExportPassword] = useState("");
+  const [exportError, setExportError] = useState<string | null>(null);
+  const exportableCount = ciphers.filter(
+    (c) => !c.deletedDate && !c.organizationId && c.viewPassword !== false,
+  ).length;
   const activeCount = ciphers.filter((c) => !c.deletedDate).length;
 
-  const handleDownloadJson = () => {
+  const handleDownloadJson = (e: Event) => {
+    e.preventDefault();
+    if (!onVerifyMasterPassword(exportPassword)) {
+      setExportError("Incorrect master password.");
+      return;
+    }
     const json = buildBitwardenJsonExport(folders, ciphers);
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -61,6 +73,8 @@ export function ExportView({
     a.download = `lightwarden-export-${stamp}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setExportPassword("");
+    setExportError(null);
     setConfirmExport(false);
   };
 
@@ -309,9 +323,9 @@ export function ExportView({
         <div className="card-header">Bitwarden JSON Export</div>
         <div className="card-body">
           <p className="muted">
-            Download an official Bitwarden-compatible JSON backup of your {activeCount} active{" "}
-            {activeCount === 1 ? "item" : "items"} and {folders.length}{" "}
-            {folders.length === 1 ? "folder" : "folders"}.
+            Download an official Bitwarden-compatible JSON backup of your {exportableCount} personal{" "}
+            {exportableCount === 1 ? "item" : "items"} and {folders.length}{" "}
+            {folders.length === 1 ? "folder" : "folders"} (organization items are excluded).
           </p>
           {!confirmExport ? (
             <div>
@@ -320,19 +334,44 @@ export function ExportView({
               </button>
             </div>
           ) : (
-            <div className="alert alert-danger">
+            <form className="alert alert-danger" onSubmit={handleDownloadJson}>
               <div>
-                <strong>Warning:</strong> This file contains your decrypted passwords in plaintext. Store it safely or encrypt it immediately.
+                <strong>Warning:</strong> This file contains your decrypted passwords in plaintext. Re-enter your master password to confirm export.
+              </div>
+              <div className="field mt-10">
+                <label htmlFor="export-mpw">Master password</label>
+                <input
+                  id="export-mpw"
+                  className="input"
+                  type="password"
+                  autoComplete="current-password"
+                  autoFocus
+                  value={exportPassword}
+                  onInput={(e) => {
+                    setExportPassword((e.target as HTMLInputElement).value);
+                    setExportError(null);
+                  }}
+                  placeholder="Enter master password to confirm"
+                />
+                {exportError && <span className="muted">{exportError}</span>}
               </div>
               <div className="detail-actions mt-10">
-                <button type="button" className="btn btn-danger" onClick={handleDownloadJson}>
-                  <IconDownload size={15} /> Download Plaintext JSON
+                <button type="submit" className="btn btn-danger" disabled={!exportPassword}>
+                  <IconDownload size={15} /> Verify &amp; Download Plaintext JSON
                 </button>
-                <button type="button" className="btn btn-ghost" onClick={() => setConfirmExport(false)}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setConfirmExport(false);
+                    setExportPassword("");
+                    setExportError(null);
+                  }}
+                >
                   Cancel
                 </button>
               </div>
-            </div>
+            </form>
           )}
         </div>
       </div>

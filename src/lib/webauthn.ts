@@ -61,7 +61,11 @@ export function parseWebAuthnRequestOptions(
   // place challenge/allowCredentials directly or inside a JSON-encoded `data` string.
   let rawObj: Record<string, unknown> = providerData;
   if (typeof providerData.data === "string") {
-    rawObj = JSON.parse(providerData.data) as Record<string, unknown>;
+    try {
+      rawObj = JSON.parse(providerData.data) as Record<string, unknown>;
+    } catch {
+      throw new Error("Malformed WebAuthn challenge JSON from server.");
+    }
   }
   const pk = (
     rawObj.publicKey && typeof rawObj.publicKey === "object" ? rawObj.publicKey : rawObj

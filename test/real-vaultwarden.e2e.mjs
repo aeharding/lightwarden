@@ -10,6 +10,19 @@ import * as api from "../src/lib/api.ts";
 
 const BASE = process.env.E2E_BASE_URL || "http://127.0.0.1:8791";
 
+const aliveRes = await fetch(`${BASE}/alive`);
+assert.equal(aliveRes.status, 200);
+
+const expectConfigName = process.env.E2E_EXPECT_CONFIG_NAME;
+const cfgRes = await fetch(`${BASE}/config.json`);
+if (expectConfigName) {
+  assert.equal(cfgRes.status, 200);
+  const cfgJson = await cfgRes.json();
+  assert.equal(cfgJson.instanceName, expectConfigName);
+} else {
+  assert.ok(cfgRes.status === 200 || cfgRes.status === 404);
+}
+
 const indexRes = await fetch(`${BASE}/`);
 assert.equal(indexRes.status, 200);
 const indexHtml = await indexRes.text();

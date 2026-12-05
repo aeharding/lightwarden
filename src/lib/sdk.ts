@@ -74,21 +74,31 @@ export function initBitwardenSdk(): Promise<void> {
   return initPromise;
 }
 
+function assertIntInRange(name: string, val: unknown, min: number, max: number): number {
+  if (typeof val !== "number" || !Number.isInteger(val) || val < min || val > max) {
+    throw new Error(`Invalid server KDF parameter (${name})`);
+  }
+  return val;
+}
+
 export function buildKdfConfig(prelogin: PreloginResponse): Kdf {
   if (prelogin.kdf === 1) {
     return {
       argon2id: {
-        iterations: prelogin.kdfIterations || 3,
-        memory: prelogin.kdfMemory || 64,
-        parallelism: prelogin.kdfParallelism || 4,
+        iterations: assertIntInRange("kdfIterations", prelogin.kdfIterations, 1, 20),
+        memory: assertIntInRange("kdfMemory", prelogin.kdfMemory, 15, 1024),
+        parallelism: assertIntInRange("kdfParallelism", prelogin.kdfParallelism, 1, 16),
       },
     };
   }
-  return {
-    pBKDF2: {
-      iterations: prelogin.kdfIterations || 600000,
-    },
-  };
+  if (prelogin.kdf === 0) {
+    return {
+      pBKDF2: {
+        iterations: assertIntInRange("kdfIterations", prelogin.kdfIterations, 5_000, 2_000_000),
+      },
+    };
+  }
+  throw new Error(`Unsupported KDF algorithm (${String(prelogin.kdf)})`);
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -117,27 +127,38 @@ export async function deriveMasterPasswordHash(
     const enc = new TextEncoder();
     const passwordBytes = enc.encode(password);
     const emailBytes = enc.encode(normalizedEmail);
-
     const masterKey = bg.PureCrypto.derive_kdf_material(passwordBytes, emailBytes, kdf);
-    const keyMaterial = await crypto.subtle.importKey(
-      "raw",
-      masterKey.slice().buffer,
-      "PBKDF2",
-      false,
-      ["deriveBits"],
-    );
-    const hashBits = await crypto.subtle.deriveBits(
-      {
-        name: "PBKDF2",
-        hash: "SHA-256",
-        salt: passwordBytes,
-        iterations: 1,
-      },
-      keyMaterial,
-      256,
-    );
-    masterKey.fill(0);
-    return bytesToBase64(new Uint8Array(hashBits));
+    const masterKeyCopy = new Uint8Array(masterKey.byteLength);
+    masterKeyCopy.set(masterKey);
+    try {
+      const keyMaterial = await crypto.subtle.importKey(
+        "raw",
+        masterKeyCopy.buffer,
+        "PBKDF2",
+        false,
+        ["deriveBits"],
+      );
+      const hashBits = await crypto.subtle.deriveBits(
+        {
+          name: "PBKDF2",
+          hash: "SHA-256",
+          salt: passwordBytes,
+          iterations: 1,
+        },
+        keyMaterial,
+        256,
+      );
+      const hashBytes = new Uint8Array(hashBits);
+      try {
+        return bytesToBase64(hashBytes);
+      } finally {
+        hashBytes.fill(0);
+      }
+    } finally {
+      masterKey.fill(0);
+      masterKeyCopy.fill(0);
+      passwordBytes.fill(0);
+    }
   }
 
   // Fallback for non-HTTPS LAN previews: derive bit-for-bit identical auth hash inside Bitwarden Rust WASM
@@ -145,16 +166,21 @@ export async function deriveMasterPasswordHash(
   const client = new bg.PasswordManagerClient(null, null, managed);
   try {
     const tmpUserKey = bg.PureCrypto.make_user_key_aes256_cbc_hmac();
-    const tmpEncKey = bg.PureCrypto.encrypt_user_key_with_master_password(
-      tmpUserKey,
-      password,
-      normalizedEmail,
-      kdf,
-    );
     const tmpRsa = bg.PureCrypto.rsa_generate_keypair();
-    const tmpEncPriv = bg.PureCrypto.wrap_decapsulation_key(tmpRsa, tmpUserKey);
-    tmpUserKey.fill(0);
-    tmpRsa.fill(0);
+    let tmpEncKey: string;
+    let tmpEncPriv: string;
+    try {
+      tmpEncKey = bg.PureCrypto.encrypt_user_key_with_master_password(
+        tmpUserKey,
+        password,
+        normalizedEmail,
+        kdf,
+      );
+      tmpEncPriv = bg.PureCrypto.wrap_decapsulation_key(tmpRsa, tmpUserKey);
+    } finally {
+      tmpUserKey.fill(0);
+      tmpRsa.fill(0);
+    }
 
     await client.crypto().initialize_user_crypto({
       userId: bg.PureCrypto.new_guid() as never,
@@ -200,6 +226,7 @@ export interface EncryptedCipherPayload {
 
 export interface VaultCryptoSession {
   readonly sdkVersion: string;
+  verifyMasterPassword(password: string): boolean;
   initOrgCrypto(orgKeys: Map<string, string>): Promise<void>;
   decryptCiphers(rawCiphers: Cipher[]): Promise<{ successes: CipherView[]; failures: Cipher[] }>;
   encryptCipher(view: CipherView): Promise<EncryptedCipherPayload>;
@@ -258,9 +285,12 @@ export async function createVaultCryptoSession(params: {
       params.kdf,
     );
     const ephemeralRsa = bg.PureCrypto.rsa_generate_keypair();
-    privateKeyEnc = bg.PureCrypto.wrap_decapsulation_key(ephemeralRsa, userKey);
-    userKey.fill(0);
-    ephemeralRsa.fill(0);
+    try {
+      privateKeyEnc = bg.PureCrypto.wrap_decapsulation_key(ephemeralRsa, userKey);
+    } finally {
+      userKey.fill(0);
+      ephemeralRsa.fill(0);
+    }
   }
 
   await client.crypto().initialize_user_crypto({
@@ -293,6 +323,22 @@ export async function createVaultCryptoSession(params: {
 
   return {
     sdkVersion,
+    verifyMasterPassword(password: string): boolean {
+      assertAlive();
+      if (!password) return false;
+      try {
+        const unwrapped = bg.PureCrypto.decrypt_user_key_with_master_password(
+          params.encryptedUserKey,
+          password,
+          normalizedEmail,
+          params.kdf,
+        );
+        unwrapped.fill(0);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     async initOrgCrypto(orgKeys: Map<string, string>) {
       assertAlive();
       if (orgKeys.size === 0) return;
@@ -324,13 +370,20 @@ export async function createVaultCryptoSession(params: {
       let wrappingKey: Uint8Array;
       if (typeof cipherView.key === "string" && cipherView.key) {
         wrappingKey = base64ToBytes(cipherView.key);
+      } else if (cipherView.organizationId) {
+        throw new Error(
+          "Cannot attach files to a legacy organization item without a per-item key. Re-save the item first to upgrade its key.",
+        );
       } else {
         const userKeyB64 = await client.crypto().get_user_encryption_key();
         const userKeyBytes = base64ToBytes(String(userKeyB64));
-        wrappingKey = rawCipher?.key
-          ? bg.PureCrypto.unwrap_symmetric_key(rawCipher.key as never, userKeyBytes)
-          : userKeyBytes;
-        if (wrappingKey !== userKeyBytes) userKeyBytes.fill(0);
+        try {
+          wrappingKey = rawCipher?.key
+            ? bg.PureCrypto.unwrap_symmetric_key(rawCipher.key as never, userKeyBytes)
+            : userKeyBytes.slice();
+        } finally {
+          userKeyBytes.fill(0);
+        }
       }
       const attKey = bg.PureCrypto.make_user_key_aes256_cbc_hmac();
       try {

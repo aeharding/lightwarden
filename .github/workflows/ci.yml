@@ -10,11 +10,13 @@ permissions:
 
 jobs:
   test:
-    name: Build, Reproducibility & Real Vaultwarden E2E
+    name: Build, Reproducibility & Hardened Real Vaultwarden E2E
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -22,41 +24,81 @@ jobs:
           node-version: "26"
           cache: npm
 
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+      - name: Install dependencies (scripts disabled)
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
-      - name: Build & verify byte-for-byte reproducibility
+      - name: Build & run unit/integration tests
         run: |
           npm run build
-          (cd dist && find . -type f | LC_ALL=C sort | xargs sha256sum) > /tmp/build1.sha256
-          rm -rf dist
-          npm run build
-          (cd dist && find . -type f | LC_ALL=C sort | xargs sha256sum) > /tmp/build2.sha256
-          diff -u /tmp/build1.sha256 /tmp/build2.sha256
-
-      - name: Run unit & integration tests
-        run: npm test
+          npm test
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build slim container image
+      - name: Verify byte-for-byte reproducible web-vault tarball (pinned Alpine builder)
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          docker buildx build --no-cache --target web-vault-tarball \
+            --build-arg SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+            --output type=local,dest=/tmp/repro1 .
+          docker buildx build --no-cache --target web-vault-tarball \
+            --build-arg SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+            --output type=local,dest=/tmp/repro2 .
+          sha256sum /tmp/repro1/lightwarden-web-vault.tar.gz /tmp/repro2/lightwarden-web-vault.tar.gz
+          cmp /tmp/repro1/lightwarden-web-vault.tar.gz /tmp/repro2/lightwarden-web-vault.tar.gz
+
+      - name: Build slim container target
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: Dockerfile.slim
+          file: Dockerfile
+          target: slim
           load: true
           tags: lightwarden:ci-slim
 
-      - name: Run real Vaultwarden E2E & /data symlink check
+      - name: Build standard container target
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          target: standard
+          load: true
+          tags: lightwarden:ci-standard
+
+      - name: Run hardened real Vaultwarden E2E (read-only + cap_drop ALL + /data symlink)
         run: |
-          docker run -d --name lw-ci -p 127.0.0.1:8791:80 \
+          DATA_DIR=$(mktemp -d)
+          chmod 0700 "$DATA_DIR"
+          echo '{"instanceName":"CI Symlink Vault","accent":"#8b5cf6"}' > "$DATA_DIR/lightwarden.json"
+          docker run -d --name lw-ci-slim \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop=ALL \
+            --cap-add=NET_BIND_SERVICE \
+            --security-opt=no-new-privileges:true \
+            -p 127.0.0.1:8791:80 \
+            -v "$DATA_DIR:/data" \
             -e SIGNUPS_ALLOWED=true \
             -e I_REALLY_WANT_VOLATILE_STORAGE=true \
             lightwarden:ci-slim
-          trap 'docker rm -f lw-ci >/dev/null 2>&1 || true' EXIT
-          for i in $(seq 1 20); do
-            curl -fsS http://127.0.0.1:8791/ >/dev/null && break
-            sleep 0.5
+          docker run -d --name lw-ci-std \
+            --read-only \
+            --tmpfs /tmp \
+            --cap-drop=ALL \
+            --cap-add=NET_BIND_SERVICE \
+            --security-opt=no-new-privileges:true \
+            -p 127.0.0.1:8792:80 \
+            -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+            lightwarden:ci-standard
+          trap 'docker rm -f lw-ci-slim lw-ci-std >/dev/null 2>&1 || true; rm -rf "$DATA_DIR"' EXIT
+          for port in 8791 8792; do
+            for i in $(seq 1 20); do
+              curl -fsS "http://127.0.0.1:${port}/alive" >/dev/null && break
+              sleep 0.5
+            done
           done
-          E2E_BASE_URL=http://127.0.0.1:8791 npm run test:real-vw
+          # Verify standard target serves /alive and clean 404 when /data/lightwarden.json is absent
+          curl -fsS http://127.0.0.1:8792/alive >/dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8792/config.json)" = "404"
+          # Run full E2E + /data/lightwarden.json symlink verification against hardened slim container
+          E2E_BASE_URL=http://127.0.0.1:8791 E2E_EXPECT_CONFIG_NAME="CI Symlink Vault" npm run test:real-vw
