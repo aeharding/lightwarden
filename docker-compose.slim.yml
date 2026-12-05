@@ -1,0 +1,19 @@
+services:
+  lightwarden:
+    image: ghcr.io/aeharding/lightwarden:slim
+    container_name: lightwarden
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    environment:
+      DOMAIN: "https://vault.example.com"
+      SIGNUPS_ALLOWED: "false"
+      WEB_VAULT_ENABLED: "true"
+      WEB_VAULT_FOLDER: "/web-vault"
+    volumes:
+      # Single persistent volume for Vaultwarden DB, attachments, and optional
+      # Lightwarden customization (/data/lightwarden.json & /data/lightwarden-welcome.webp)
+      - lightwarden-data:/data
+
+volumes:
+  lightwarden-data:

@@ -1,0 +1,264 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { analyzeVaultHealth } from "../src/lib/health.ts";
+import { buildTotpUri, generateQrMatrix } from "../src/lib/qr.ts";
+import type { CipherView } from "../src/lib/types.ts";
+
+function makeLogin(overrides: Partial<CipherView>): CipherView {
+  const now = new Date().toISOString();
+  return {
+    id: crypto.randomUUID(),
+    collectionIds: [],
+    name: "Test",
+    type: 1,
+    favorite: false,
+    reprompt: 0,
+    organizationUseTotp: false,
+    edit: true,
+    viewPassword: true,
+    creationDate: now,
+    revisionDate: now,
+    ...overrides,
+  };
+}
+
+test("Vault Health detects reused, weak, missing 2FA, and public HTTP while allowing local .home.arpa", () => {
+  const ciphers: CipherView[] = [
+    makeLogin({
+      name: "Strong with TOTP",
+      login: {
+        username: "u1",
+        password: "S9!kT3@wM7#pC5$vN2^qB8&r",
+        totp: "JBSWY3DPEHPK3PXP",
+        uris: [{ uri: "https://secure.example.com" }],
+      },
+    }),
+    makeLogin({
+      name: "Homelab Local HTTP (reused)",
+      login: {
+        username: "root",
+        password: "reused-long-password-here",
+        uris: [{ uri: "http://pve.home.arpa:8006" }, { uri: "http://10.0.0.10:8080" }],
+      },
+    }),
+    makeLogin({
+      name: "Public HTTP (reused)",
+      login: {
+        username: "ops",
+        password: "reused-long-password-here",
+        uris: [{ uri: "http://legacy.example.org/login" }],
+      },
+    }),
+    makeLogin({
+      name: "Weak Password",
+      login: {
+        username: "bob",
+        password: "password1",
+        uris: [{ uri: "https://old.example.net" }],
+      },
+    }),
+  ];
+
+  const report = analyzeVaultHealth(ciphers);
+  assert.equal(report.totalLogins, 4);
+  assert.equal(report.reusedGroups.length, 1);
+  assert.equal(report.reusedItemCount, 2);
+  assert.equal(report.weakPasswords.length, 1);
+  assert.equal(report.weakPasswords[0].cipher.name, "Weak Password");
+  assert.equal(report.missingTotp.length, 3);
+  assert.equal(report.insecureUris.length, 1);
+  assert.equal(report.insecureUris[0].uri, "http://legacy.example.org/login");
+  assert.ok(report.score < 100 && report.score >= 0);
+});
+
+test("Offline QR generator builds valid finder patterns and handles otpauth:// URIs", () => {
+  const uri = buildTotpUri("JBSWY3DPEHPK3PXP", "GitHub", "Lightwarden");
+  assert.equal(uri, "otpauth://totp/Lightwarden:GitHub?secret=JBSWY3DPEHPK3PXP&issuer=Lightwarden");
+
+  const passthrough = buildTotpUri("otpauth://totp/Custom?secret=ABC", "Ignored");
+  assert.equal(passthrough, "otpauth://totp/Custom?secret=ABC");
+
+  const qr = generateQrMatrix(uri);
+  assert.ok(qr.size >= 21 && (qr.size - 17) % 4 === 0, `Invalid QR dimension: ${qr.size}`);
+  // Verify top-left 7x7 finder pattern outer border is all dark and center 3x3 is dark
+  for (let i = 0; i < 7; i++) {
+    assert.equal(qr.modules[0][i], true);
+    assert.equal(qr.modules[6][i], true);
+    assert.equal(qr.modules[i][0], true);
+    assert.equal(qr.modules[i][6], true);
+  }
+  assert.equal(qr.modules[3][3], true);
+  assert.equal(qr.modules[1][1], false);
+});
+
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  parseWebAuthnRequestOptions,
+  serializeAssertionForVaultwarden,
+} from "../src/lib/webauthn.ts";
+
+test("WebAuthn hardware key helper parses Vaultwarden provider 7 challenges and serializes assertions", () => {
+  const challengeBytes = new Uint8Array([1, 2, 3, 250, 251, 252, 253, 254, 255]);
+  const b64u = bytesToBase64Url(challengeBytes);
+  assert.ok(!b64u.includes("+") && !b64u.includes("/") && !b64u.includes("="));
+  assert.deepEqual(Array.from(base64UrlToBytes(b64u)), Array.from(challengeBytes));
+
+  const credIdB64u = bytesToBase64Url(new Uint8Array([9, 8, 7, 6]));
+  const opts = parseWebAuthnRequestOptions({
+    publicKey: {
+      challenge: b64u,
+      rpId: "vault.example.com",
+      timeout: 60000,
+      userVerification: "discouraged",
+      allowCredentials: [{ id: credIdB64u, type: "public-key", transports: ["usb", "nfc"] }],
+    },
+  });
+  assert.equal(opts.rpId, "vault.example.com");
+  assert.equal(opts.allowCredentials?.length, 1);
+  assert.deepEqual(Array.from(new Uint8Array(opts.challenge as ArrayBuffer)), Array.from(challengeBytes));
+
+  const fakeCred = {
+    id: credIdB64u,
+    rawId: new Uint8Array([9, 8, 7, 6]).buffer,
+    type: "public-key",
+    response: {
+      authenticatorData: new Uint8Array([10, 20]).buffer,
+      clientDataJSON: new Uint8Array([30, 40]).buffer,
+      signature: new Uint8Array([50, 60]).buffer,
+      userHandle: null,
+    },
+    getClientExtensionResults: () => ({}),
+  } as unknown as PublicKeyCredential;
+
+  const serialized = JSON.parse(serializeAssertionForVaultwarden(fakeCred));
+  assert.equal(serialized.id, credIdB64u);
+  assert.equal(serialized.rawId, credIdB64u);
+  assert.equal(serialized.type, "public-key");
+  assert.equal(serialized.response.authenticatorData, bytesToBase64Url(new Uint8Array([10, 20])));
+  assert.equal(serialized.response.signature, bytesToBase64Url(new Uint8Array([50, 60])));
+  assert.equal("userHandle" in serialized.response, false);
+});
+
+import {
+  isEditableTarget,
+  resolveKeyboardAction,
+  stepCipherSelection,
+} from "../src/hooks/useKeyboardNav.ts";
+
+test("Keyboard nav resolves shortcuts and ignores editable/modal contexts cleanly", () => {
+  assert.equal(isEditableTarget({ tagName: "INPUT" }), true);
+  assert.equal(isEditableTarget({ tagName: "textarea" }), true);
+  assert.equal(isEditableTarget({ tagName: "SELECT" }), true);
+  assert.equal(isEditableTarget({ tagName: "DIV", isContentEditable: true }), true);
+  assert.equal(isEditableTarget({ tagName: "BUTTON" }), false);
+  assert.equal(isEditableTarget(null), false);
+
+  const listState = { modalOpen: false, listVisible: true };
+  assert.equal(resolveKeyboardAction({ key: "k", metaKey: true }, listState), "togglePalette");
+  assert.equal(resolveKeyboardAction({ key: "K", ctrlKey: true }, listState), "togglePalette");
+  assert.equal(resolveKeyboardAction({ key: "l", metaKey: true, shiftKey: true }, listState), "lockVault");
+  assert.equal(resolveKeyboardAction({ key: "L", ctrlKey: true, shiftKey: true }, listState), "lockVault");
+  assert.equal(resolveKeyboardAction({ key: "/" }, listState), "focusSearch");
+  assert.equal(resolveKeyboardAction({ key: "ArrowDown" }, listState), "selectNext");
+  assert.equal(resolveKeyboardAction({ key: "ArrowUp" }, listState), "selectPrev");
+
+  // Suppressed inside inputs, selects, modals, or tool views
+  assert.equal(resolveKeyboardAction({ key: "/", target: { tagName: "INPUT" } }, listState), null);
+  assert.equal(resolveKeyboardAction({ key: "ArrowDown", target: { tagName: "SELECT" } }, listState), null);
+  assert.equal(resolveKeyboardAction({ key: "ArrowDown" }, { modalOpen: true, listVisible: true }), null);
+  assert.equal(resolveKeyboardAction({ key: "ArrowUp" }, { modalOpen: false, listVisible: false }), null);
+  assert.equal(resolveKeyboardAction({ key: "/" }, { modalOpen: false, listVisible: false }), null);
+
+  // Cmd/Ctrl+K and Cmd/Ctrl+Shift+L still work when modal is open
+  assert.equal(resolveKeyboardAction({ key: "k", metaKey: true }, { modalOpen: true, listVisible: true }), "togglePalette");
+  assert.equal(resolveKeyboardAction({ key: "l", ctrlKey: true, shiftKey: true }, { modalOpen: true, listVisible: false }), "lockVault");
+});
+
+test("stepCipherSelection steps without out-of-bounds jumps or jank", () => {
+  const ids = ["a", "b", "c"];
+  assert.equal(stepCipherSelection([], null, "next"), null);
+  assert.equal(stepCipherSelection(ids, null, "next"), "a");
+  assert.equal(stepCipherSelection(ids, null, "prev"), "c");
+  assert.equal(stepCipherSelection(ids, "a", "next"), "b");
+  assert.equal(stepCipherSelection(ids, "c", "next"), "c");
+  assert.equal(stepCipherSelection(ids, "b", "prev"), "a");
+  assert.equal(stepCipherSelection(ids, "a", "prev"), "a");
+  assert.equal(stepCipherSelection(ids, "missing", "next"), "a");
+  assert.equal(stepCipherSelection(ids, "missing", "prev"), "c");
+});
+
+import { applyRangeToggle } from "../src/hooks/useKeyboardNav.ts";
+
+test("applyRangeToggle selects and deselects inclusive ranges on Shift+click", () => {
+  const ids = ["a", "b", "c", "d", "e"];
+  let sel = applyRangeToggle(ids, new Set(), null, "b", false);
+  assert.deepEqual([...sel], ["b"]);
+
+  // Shift+click downward b -> d selects b, c, d
+  sel = applyRangeToggle(ids, sel, "b", "d", true);
+  assert.deepEqual([...sel].sort(), ["b", "c", "d"]);
+
+  // Shift+click upward d -> a selects a, b, c, d
+  sel = applyRangeToggle(ids, sel, "d", "a", true);
+  assert.deepEqual([...sel].sort(), ["a", "b", "c", "d"]);
+
+  // Shift+click already-checked item deselects the range
+  sel = applyRangeToggle(ids, sel, "d", "b", true);
+  assert.deepEqual([...sel], ["a"]);
+});
+
+test("Mnemonic single-key shortcuts resolve cleanly and stay silent in inputs/modals", () => {
+  const open = { modalOpen: false, listVisible: true };
+  assert.equal(resolveKeyboardAction({ key: "e" }, open), "editItem");
+  assert.equal(resolveKeyboardAction({ key: "n" }, open), "newItem");
+  assert.equal(resolveKeyboardAction({ key: "p" }, open), "copyPassword");
+  assert.equal(resolveKeyboardAction({ key: "u" }, open), "copyUsername");
+  assert.equal(resolveKeyboardAction({ key: "t" }, open), "copyTotp");
+  assert.equal(resolveKeyboardAction({ key: "r" }, open), "restoreItem");
+  assert.equal(resolveKeyboardAction({ key: "e", target: { tagName: "INPUT" } }, open), null);
+  assert.equal(resolveKeyboardAction({ key: "p" }, { modalOpen: true, listVisible: true }), null);
+});
+
+import {
+  BUILT_IN_PREFS,
+  buildInstanceConfigJson,
+  mergePrefs,
+  sanitizePartialPrefs,
+} from "../src/lib/prefs.ts";
+
+test("Instance config merge: built-in <- /data/lightwarden.json <- live preview overrides, with clamping", () => {
+  const instance = sanitizePartialPrefs({
+    instanceName: "Homelab Vault",
+    welcomeImage: "./custom-welcome.webp",
+    accent: "emerald",
+    autoLockMinutes: 30,
+    generator: { length: 32, special: false },
+  });
+  const preview = sanitizePartialPrefs({
+    accent: "rose",
+    density: "compact",
+    autoLockMinutes: 999, // clamped to 240
+    welcomeImage: "https://evil.example/tracker.png", // rejected (only relative paths allowed)
+    generator: { length: 4 }, // clamped to 8
+  });
+
+  const merged = mergePrefs(instance, preview);
+  assert.equal(merged.instanceName, "Homelab Vault");
+  assert.equal(merged.welcomeImage, "./custom-welcome.webp");
+  assert.equal(merged.accent, "rose");
+  assert.equal(merged.density, "compact");
+  assert.equal(merged.autoLockMinutes, 240);
+  assert.equal(merged.clipboardClearSeconds, BUILT_IN_PREFS.clipboardClearSeconds);
+  assert.equal(merged.generator.length, 8);
+  assert.equal(merged.generator.special, false);
+
+  const exported = JSON.parse(buildInstanceConfigJson(merged));
+  assert.equal(exported.instanceName, "Homelab Vault");
+  assert.equal(exported.accent, "rose");
+
+  // Custom hex accent color is normalized & invalid hex / CSS injection is rejected
+  assert.equal(sanitizePartialPrefs({ accent: "#8B5CF6" }).accent, "#8b5cf6");
+  assert.equal(sanitizePartialPrefs({ accent: "#xyz123" }).accent, undefined);
+  assert.equal(sanitizePartialPrefs({ accent: "#123456; color: red" }).accent, undefined);
+});

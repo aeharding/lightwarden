@@ -1,0 +1,361 @@
+import { useEffect, useState } from "preact/hooks";
+import { isWebAuthnSupported, runWebAuthnAssertion } from "../lib/webauthn";
+import type { TwoFactorChallenge } from "../lib/types";
+import { FeatherVaultLogo } from "./FeatherVaultLogo";
+import { IconEye, IconEyeOff, IconKey, IconLock, IconMoon, IconSun } from "./Icons";
+
+interface LoginViewProps {
+  instanceName: string;
+  welcomeImage: string;
+  initialEmail?: string;
+  theme: "dark" | "light";
+  onToggleTheme: () => void;
+  onAuthenticate: (params: {
+    email: string;
+    password: string;
+    twoFactorToken?: string;
+    twoFactorProvider?: number;
+  }) => Promise<TwoFactorChallenge | null>;
+  onRequestEmail2fa: (email: string, password: string) => Promise<void>;
+}
+
+const PROVIDER_LABELS: Record<number, string> = {
+  7: "Hardware Security Key (WebAuthn / FIDO2)",
+  0: "Authenticator App (TOTP)",
+  3: "YubiKey OTP",
+  1: "Email Verification Code",
+};
+
+const PROVIDER_PRIORITY = [7, 0, 3, 1];
+
+export function LoginView({
+  instanceName,
+  welcomeImage,
+  initialEmail = "",
+  theme,
+  onToggleTheme,
+  onAuthenticate,
+  onRequestEmail2fa,
+}: LoginViewProps) {
+  const [email, setEmail] = useState(initialEmail);
+  const [password, setPassword] = useState("");
+  const [showPw, setShowPw] = useState(false);
+  const [challenge, setChallenge] = useState<TwoFactorChallenge | null>(null);
+  const [selectedProvider, setSelectedProvider] = useState<number>(0);
+  const [twoFactorToken, setTwoFactorToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [emailSent, setEmailSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [welcomeFailed, setWelcomeFailed] = useState(false);
+
+  useEffect(() => {
+    if (initialEmail && !email) setEmail(initialEmail);
+  }, [initialEmail]);
+
+  useEffect(() => {
+    setWelcomeFailed(false);
+  }, [welcomeImage]);
+
+  const isInsecureHttp =
+    typeof window !== "undefined" &&
+    window.location.protocol === "http:" &&
+    window.location.hostname !== "localhost" &&
+    window.location.hostname !== "127.0.0.1";
+
+  const triggerWebAuthn = async (activeChallenge: TwoFactorChallenge) => {
+    setError(null);
+    setBusy(true);
+    try {
+      const assertionJson = await runWebAuthnAssertion(activeChallenge.providersData["7"]);
+      await onAuthenticate({
+        email: email.trim(),
+        password,
+        twoFactorProvider: 7,
+        twoFactorToken: assertionJson,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Hardware security key verification failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (challenge && selectedProvider === 7 && isWebAuthnSupported()) {
+      void triggerWebAuthn(challenge);
+    }
+  }, [challenge, selectedProvider]);
+
+  const handleSendEmailCode = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      await onRequestEmail2fa(email.trim(), password);
+      setEmailSent(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send verification email.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmit = async (e: Event) => {
+    e.preventDefault();
+    setError(null);
+    if (!email.trim() || !password) {
+      setError("Enter your email and master password.");
+      return;
+    }
+
+    if (challenge && selectedProvider === 7) {
+      await triggerWebAuthn(challenge);
+      return;
+    }
+
+    const normalizedToken =
+      challenge && selectedProvider !== 3
+        ? twoFactorToken.replace(/\s+/g, "")
+        : twoFactorToken.trim();
+
+    if (challenge && !normalizedToken) {
+      setError("Enter your verification code.");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const nextChallenge = await onAuthenticate({
+        email: email.trim(),
+        password,
+        twoFactorToken: challenge ? normalizedToken : undefined,
+        twoFactorProvider: challenge ? selectedProvider : undefined,
+      });
+      if (nextChallenge) {
+        setChallenge(nextChallenge);
+        const preferred =
+          PROVIDER_PRIORITY.find(
+            (p) => nextChallenge.providers.includes(p) && (p !== 7 || isWebAuthnSupported()),
+          ) ??
+          PROVIDER_PRIORITY.find((p) => nextChallenge.providers.includes(p)) ??
+          nextChallenge.providers[0] ??
+          0;
+        setSelectedProvider(preferred);
+        setTwoFactorToken("");
+        setEmailSent(false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Authentication failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const isWebAuthnSelected = Boolean(challenge && selectedProvider === 7);
+  const showWelcome = Boolean(welcomeImage && !welcomeFailed);
+
+  return (
+    <div className={`auth-shell ${showWelcome ? "auth-split" : ""}`}>
+      <div className="auth-panel">
+        <div className="auth-card">
+          <div className="auth-header">
+            <FeatherVaultLogo size={56} />
+            <div>
+              <h1 className="auth-title">{instanceName}</h1>
+              <p className="auth-subtitle">
+                {challenge
+                  ? "Verify your second factor to unlock"
+                  : "Sign in to unlock your vault"}
+              </p>
+            </div>
+          </div>
+
+          {isInsecureHttp && (
+            <div className="alert alert-warn" role="status">
+              Unencrypted HTTP connection detected. Serve behind HTTPS in production (required for WebAuthn hardware keys).
+            </div>
+          )}
+
+          {error && (
+            <div className="alert alert-danger" role="alert">
+              {error}
+            </div>
+          )}
+
+          <form className="auth-form" onSubmit={handleSubmit}>
+            {!challenge ? (
+              <>
+                <div className="field">
+                  <label htmlFor="lw-email">Email address</label>
+                  <input
+                    id="lw-email"
+                    className="input"
+                    type="email"
+                    autoComplete="username"
+                    autoFocus={!initialEmail}
+                    placeholder="you@example.com"
+                    value={email}
+                    onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+                    disabled={busy}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor="lw-password">Master password</label>
+                  <div className="input-with-btn">
+                    <input
+                      id="lw-password"
+                      className="input"
+                      type={showPw ? "text" : "password"}
+                      autoComplete="current-password"
+                      autoFocus={Boolean(initialEmail)}
+                      placeholder="••••••••••••••••"
+                      value={password}
+                      onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
+                      disabled={busy}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-icon"
+                      title={showPw ? "Hide password" : "Show password"}
+                      aria-label={showPw ? "Hide password" : "Show password"}
+                      onClick={() => setShowPw((v) => !v)}
+                      disabled={busy}
+                    >
+                      {showPw ? <IconEyeOff size={18} /> : <IconEye size={18} />}
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                {challenge.providers.length > 1 && (
+                  <div className="field">
+                    <label htmlFor="lw-2fa-provider">Verification method</label>
+                    <select
+                      id="lw-2fa-provider"
+                      className="select"
+                      value={selectedProvider}
+                      onChange={(e) => {
+                        setSelectedProvider(Number((e.target as HTMLSelectElement).value));
+                        setTwoFactorToken("");
+                        setError(null);
+                      }}
+                      disabled={busy}
+                    >
+                      {challenge.providers.map((p) => (
+                        <option key={p} value={p}>
+                          {PROVIDER_LABELS[p] ?? `Provider #${p}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {isWebAuthnSelected ? (
+                  <div className="hwkey-box">
+                    <div className="hwkey-icon">
+                      <IconKey size={20} />
+                    </div>
+                    <div className="hwkey-title">
+                      {busy ? "Waiting for security key…" : "Hardware Security Key"}
+                    </div>
+                    <p className="hwkey-hint">
+                      Insert or tap your FIDO2 security key (YubiKey, Touch ID, or Passkey) to complete sign-in.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {selectedProvider === 1 && (
+                      <div className="detail-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={handleSendEmailCode}
+                          disabled={busy}
+                        >
+                          {emailSent ? "Resend Email Code" : "Send Email Code"}
+                        </button>
+                        {emailSent && <span className="muted">Code sent to {email}</span>}
+                      </div>
+                    )}
+
+                    <div className="field">
+                      <label htmlFor="lw-2fa-code">
+                        {PROVIDER_LABELS[selectedProvider] ?? "Verification code"}
+                      </label>
+                      <input
+                        id="lw-2fa-code"
+                        className="input mono"
+                        type="text"
+                        inputMode={selectedProvider === 3 ? "text" : "numeric"}
+                        autoComplete="one-time-code"
+                        autoFocus
+                        placeholder={selectedProvider === 3 ? "Touch YubiKey to insert OTP…" : "123 456"}
+                        value={twoFactorToken}
+                        onInput={(e) => setTwoFactorToken((e.target as HTMLInputElement).value)}
+                        disabled={busy}
+                      />
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+
+            <button type="submit" className="btn btn-primary btn-full" disabled={busy}>
+              {isWebAuthnSelected ? <IconKey size={15} /> : <IconLock size={15} />}
+              {busy
+                ? isWebAuthnSelected
+                  ? "Touch your security key…"
+                  : "Deriving keys & unlocking…"
+                : isWebAuthnSelected
+                  ? "Use Security Key"
+                  : challenge
+                    ? "Verify & Unlock"
+                    : "Unlock Vault"}
+            </button>
+
+            {challenge && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-full"
+                onClick={() => {
+                  setChallenge(null);
+                  setTwoFactorToken("");
+                  setError(null);
+                }}
+                disabled={busy}
+              >
+                Back to password
+              </button>
+            )}
+          </form>
+        </div>
+
+        <div className="auth-footer">
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={onToggleTheme}
+            title="Toggle color theme"
+          >
+            {theme === "dark" ? <IconSun size={14} /> : <IconMoon size={14} />}
+            {theme === "dark" ? "Light mode" : "Dark mode"}
+          </button>
+        </div>
+      </div>
+
+      {showWelcome && (
+        <div className="auth-welcome-pane" aria-hidden="true">
+          <div className="auth-welcome-frame">
+            <img
+              src={welcomeImage}
+              alt=""
+              className="auth-welcome-img"
+              onError={() => setWelcomeFailed(true)}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

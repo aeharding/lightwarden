@@ -1,0 +1,29 @@
+{
+  "name": "lightwarden",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "Featherweight web vault for Vaultwarden powered by the official Bitwarden Rust WASM SDK",
+  "homepage": "https://github.com/aeharding/lightwarden",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aeharding/lightwarden.git"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "node --test test/*.test.mjs test/*.test.ts",
+    "test:real-vw": "node test/real-vaultwarden.e2e.mjs",
+    "demo": "node test/mock-vaultwarden.mjs"
+  },
+  "dependencies": {
+    "@bitwarden/sdk-internal": "0.2.0-main.1293",
+    "preact": "^10.25.4"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

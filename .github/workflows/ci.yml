@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build, Reproducibility & Real Vaultwarden E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build & verify byte-for-byte reproducibility
+        run: |
+          npm run build
+          (cd dist && find . -type f | LC_ALL=C sort | xargs sha256sum) > /tmp/build1.sha256
+          rm -rf dist
+          npm run build
+          (cd dist && find . -type f | LC_ALL=C sort | xargs sha256sum) > /tmp/build2.sha256
+          diff -u /tmp/build1.sha256 /tmp/build2.sha256
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build slim container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.slim
+          load: true
+          tags: lightwarden:ci-slim
+
+      - name: Run real Vaultwarden E2E & /data symlink check
+        run: |
+          docker run -d --name lw-ci -p 127.0.0.1:8791:80 \
+            -e SIGNUPS_ALLOWED=true \
+            -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+            lightwarden:ci-slim
+          trap 'docker rm -f lw-ci >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8791/ >/dev/null && break
+            sleep 0.5
+          done
+          E2E_BASE_URL=http://127.0.0.1:8791 npm run test:real-vw

@@ -1,0 +1,24 @@
+{
+  "instanceName": "Lightwarden",
+  "welcomeImage": "./welcome.webp",
+  "theme": "system",
+  "accent": "blue",
+  "density": "comfortable",
+  "showMnemonics": true,
+  "rememberEmail": false,
+  "autoLockMinutes": 15,
+  "clipboardClearSeconds": 30,
+  "generator": {
+    "mode": "password",
+    "length": 24,
+    "uppercase": true,
+    "lowercase": true,
+    "numbers": true,
+    "special": true,
+    "avoidAmbiguous": true,
+    "numWords": 5,
+    "wordSeparator": "-",
+    "capitalize": true,
+    "includeNumber": true
+  }
+}

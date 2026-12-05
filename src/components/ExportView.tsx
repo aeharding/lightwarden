@@ -1,0 +1,367 @@
+import { useState } from "preact/hooks";
+import { buildBitwardenJsonExport } from "../lib/export";
+import {
+  buildInstanceConfigJson,
+  isCustomAccent,
+  VALID_ACCENTS,
+  type AccentPref,
+  type DensityPref,
+  type LightwardenPrefs,
+  type PartialPrefs,
+  type PresetAccent,
+  type ThemePref,
+} from "../lib/prefs";
+import type { CipherView, FolderView } from "../lib/types";
+import { IconCheck, IconCopy, IconDownload, IconLock, IconRestore } from "./Icons";
+
+interface ExportViewProps {
+  email: string;
+  sdkVersion: string;
+  ciphers: CipherView[];
+  folders: FolderView[];
+  prefs: LightwardenPrefs;
+  hasPreviewChanges: boolean;
+  onUpdatePrefs: (patch: PartialPrefs) => void;
+  onResetPrefs: () => void;
+  onCopy: (text: string, label: string, sensitive?: boolean) => void;
+  onLockNow: () => void;
+}
+
+const ACCENT_NAMES: Record<PresetAccent, string> = {
+  blue: "Glacial Blue",
+  indigo: "Indigo",
+  emerald: "Emerald",
+  amber: "Amber",
+  rose: "Rose",
+  slate: "Slate",
+};
+
+export function ExportView({
+  email,
+  sdkVersion,
+  ciphers,
+  folders,
+  prefs,
+  hasPreviewChanges,
+  onUpdatePrefs,
+  onResetPrefs,
+  onCopy,
+  onLockNow,
+}: ExportViewProps) {
+  const [confirmExport, setConfirmExport] = useState(false);
+  const activeCount = ciphers.filter((c) => !c.deletedDate).length;
+
+  const handleDownloadJson = () => {
+    const json = buildBitwardenJsonExport(folders, ciphers);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `lightwarden-export-${stamp}.json`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setConfirmExport(false);
+  };
+
+  const handleDownloadConfigJson = () => {
+    const json = buildInstanceConfigJson(prefs);
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "lightwarden.json";
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  return (
+    <div className="detail-inner">
+      <div className="detail-header">
+        <div>
+          <h2 className="detail-title">Config &amp; Export</h2>
+          <p className="muted">
+            Preview instance settings, generate <span className="mono">lightwarden.json</span>, or export your vault.
+          </p>
+        </div>
+        <button type="button" className="btn" onClick={onLockNow}>
+          <IconLock size={15} /> Lock Vault
+        </button>
+      </div>
+
+      {/* Instance Config Generator (Live Preview — never saved to browser storage) */}
+      <div className="card">
+        <div className="card-header">
+          <span>Instance Config Generator</span>
+          <div className="detail-actions">
+            {hasPreviewChanges && <span className="badge badge-warn">Live preview</span>}
+            {hasPreviewChanges && (
+              <button type="button" className="btn btn-ghost btn-sm" onClick={onResetPrefs}>
+                <IconRestore size={14} /> Reset Preview
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="card-body">
+          <p className="muted">
+            Changes below <strong>preview live in this session only</strong> and are not saved per browser.
+            Download <span className="mono">lightwarden.json</span> into your Vaultwarden{" "}
+            <span className="mono">/data</span> volume (plus an optional{" "}
+            <span className="mono">lightwarden-welcome.webp</span>) to apply instance-wide.
+          </p>
+
+          <div className="field">
+            <label htmlFor="set-instance-name">Instance name</label>
+            <input
+              id="set-instance-name"
+              className="input"
+              type="text"
+              maxLength={48}
+              value={prefs.instanceName}
+              onInput={(e) =>
+                onUpdatePrefs({
+                  instanceName: (e.target as HTMLInputElement).value || "Lightwarden",
+                })
+              }
+              placeholder="Lightwarden"
+            />
+          </div>
+
+          <div className="field">
+            <label>Accent color</label>
+            <div className="color-picker-row" role="radiogroup" aria-label="Accent color">
+              {VALID_ACCENTS.map((accent) => {
+                const active = prefs.accent === accent;
+                return (
+                  <button
+                    key={accent}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    aria-label={ACCENT_NAMES[accent]}
+                    title={ACCENT_NAMES[accent]}
+                    className={`color-dot-btn ${accent} ${active ? "active" : ""}`}
+                    onClick={() => onUpdatePrefs({ accent })}
+                  >
+                    {active && <IconCheck size={16} />}
+                  </button>
+                );
+              })}
+
+              <label
+                className={`color-dot-btn color-dot-custom ${isCustomAccent(prefs.accent) ? "active" : ""}`}
+                title={isCustomAccent(prefs.accent) ? `Custom (${prefs.accent})` : "Custom color"}
+              >
+                <input
+                  type="color"
+                  className="color-dot-input"
+                  aria-label="Custom accent color"
+                  value={isCustomAccent(prefs.accent) ? prefs.accent : "#8b5cf6"}
+                  onInput={(e) => {
+                    const hex = (e.target as HTMLInputElement).value as AccentPref;
+                    onUpdatePrefs({ accent: hex });
+                  }}
+                />
+                {isCustomAccent(prefs.accent) && (
+                  <span className="color-dot-custom-inner">
+                    <IconCheck size={14} />
+                  </span>
+                )}
+              </label>
+
+              {isCustomAccent(prefs.accent) && (
+                <span className="color-hex-tag mono">{prefs.accent}</span>
+              )}
+            </div>
+          </div>
+
+          <div className="form-row">
+            <div className="field">
+              <label>Default color mode</label>
+              <div className="seg-control">
+                {(["system", "dark", "light"] as ThemePref[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`seg-btn ${prefs.theme === m ? "active" : ""}`}
+                    onClick={() => onUpdatePrefs({ theme: m })}
+                  >
+                    {m[0].toUpperCase() + m.slice(1)}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="field">
+              <label>List density</label>
+              <div className="seg-control">
+                {(["comfortable", "compact"] as DensityPref[]).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    className={`seg-btn ${prefs.density === d ? "active" : ""}`}
+                    onClick={() => onUpdatePrefs({ density: d })}
+                  >
+                    {d[0].toUpperCase() + d.slice(1)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="form-row">
+            <div className="field">
+              <label htmlFor="set-lock">Auto-lock after inactivity</label>
+              <select
+                id="set-lock"
+                className="select"
+                value={prefs.autoLockMinutes}
+                onChange={(e) =>
+                  onUpdatePrefs({ autoLockMinutes: Number((e.target as HTMLSelectElement).value) })
+                }
+              >
+                <option value={5}>5 minutes</option>
+                <option value={15}>15 minutes</option>
+                <option value={30}>30 minutes</option>
+                <option value={60}>1 hour</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="set-clip">Clear clipboard after copy</label>
+              <select
+                id="set-clip"
+                className="select"
+                value={prefs.clipboardClearSeconds}
+                onChange={(e) =>
+                  onUpdatePrefs({
+                    clipboardClearSeconds: Number((e.target as HTMLSelectElement).value),
+                  })
+                }
+              >
+                <option value={15}>15 seconds</option>
+                <option value={30}>30 seconds</option>
+                <option value={60}>60 seconds</option>
+                <option value={0}>Off</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="form-row">
+            <label className="check-row">
+              <input
+                type="checkbox"
+                className="lw-checkbox"
+                checked={prefs.showMnemonics}
+                onChange={(e) =>
+                  onUpdatePrefs({ showMnemonics: (e.target as HTMLInputElement).checked })
+                }
+              />
+              Show shortcut underlines
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                className="lw-checkbox"
+                checked={prefs.rememberEmail}
+                onChange={(e) =>
+                  onUpdatePrefs({ rememberEmail: (e.target as HTMLInputElement).checked })
+                }
+              />
+              Remember email on login
+            </label>
+          </div>
+
+          <label className="check-row">
+            <input
+              type="checkbox"
+              className="lw-checkbox"
+              checked={Boolean(prefs.welcomeImage)}
+              onChange={(e) =>
+                onUpdatePrefs({
+                  welcomeImage: (e.target as HTMLInputElement).checked ? "./welcome.webp" : "",
+                })
+              }
+            />
+            Show split-screen login artwork
+          </label>
+
+          <div className="detail-actions">
+            <button
+              type="button"
+              className={`btn ${hasPreviewChanges ? "btn-primary" : ""}`}
+              onClick={handleDownloadConfigJson}
+            >
+              <IconDownload size={15} /> Download lightwarden.json
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onCopy(buildInstanceConfigJson(prefs), "lightwarden.json")}
+            >
+              <IconCopy size={15} /> Copy JSON
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Bitwarden JSON Export */}
+      <div className="card">
+        <div className="card-header">Bitwarden JSON Export</div>
+        <div className="card-body">
+          <p className="muted">
+            Download an official Bitwarden-compatible JSON backup of your {activeCount} active{" "}
+            {activeCount === 1 ? "item" : "items"} and {folders.length}{" "}
+            {folders.length === 1 ? "folder" : "folders"}.
+          </p>
+          {!confirmExport ? (
+            <div>
+              <button type="button" className="btn" onClick={() => setConfirmExport(true)}>
+                <IconDownload size={15} /> Prepare Unencrypted JSON Export
+              </button>
+            </div>
+          ) : (
+            <div className="alert alert-danger">
+              <div>
+                <strong>Warning:</strong> This file contains your decrypted passwords in plaintext. Store it safely or encrypt it immediately.
+              </div>
+              <div className="detail-actions mt-10">
+                <button type="button" className="btn btn-danger" onClick={handleDownloadJson}>
+                  <IconDownload size={15} /> Download Plaintext JSON
+                </button>
+                <button type="button" className="btn btn-ghost" onClick={() => setConfirmExport(false)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Runtime Info */}
+      <div className="card">
+        <div className="card-header">Runtime Info</div>
+        <div className="kv-row">
+          <div className="kv-left">
+            <div className="kv-label">Account</div>
+            <div className="kv-value">{email}</div>
+          </div>
+        </div>
+        <div className="kv-row">
+          <div className="kv-left">
+            <div className="kv-label">Vault Contents</div>
+            <div className="kv-value">
+              {activeCount} active {activeCount === 1 ? "item" : "items"} · {folders.length}{" "}
+              {folders.length === 1 ? "folder" : "folders"}
+            </div>
+          </div>
+        </div>
+        <div className="kv-row">
+          <div className="kv-left">
+            <div className="kv-label">Crypto Engine</div>
+            <div className="kv-value mono">@bitwarden/sdk-internal ({sdkVersion})</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
