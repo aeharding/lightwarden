@@ -98,7 +98,7 @@ gh attestation verify lightwarden-web-vault.tar.gz \
 SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
 mkdir -p out-dist
 docker run --rm -v "$PWD:/src:ro" -v "$PWD/out-dist:/out" \
-  node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 \
+  node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb \
   sh -ec 'cp -r /src/package.json /src/package-lock.json /src/index.html /src/tsconfig.json /src/vite.config.ts /src/public /src/src /tmp/ && cd /tmp && npm ci --no-audit --no-fund && npm run build && chmod -R u=rwX,go=rX /tmp/dist && cp -a /tmp/dist/. /out/'
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
   --mode='u+rwX,go+rX,go-w' \

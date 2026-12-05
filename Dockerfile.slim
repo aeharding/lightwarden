@@ -2,7 +2,7 @@
 
 # 1. Build the ultralight Lightwarden frontend on the native builder arch
 #    (static JS/HTML/CSS/WASM is architecture-independent and bit-for-bit identical across arches)
-FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS frontend
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS frontend
 WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund

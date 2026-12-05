@@ -24,7 +24,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "26"
           cache: npm
 
       - name: Install, build & test
@@ -76,7 +76,7 @@ jobs:
           docker run --rm \
             -v "$PWD:/src:ro" \
             -v "$PWD/out-dist:/out" \
-            node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 \
+            node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb \
             sh -ec '
               cp -r /src/package.json /src/package-lock.json /src/index.html /src/tsconfig.json /src/vite.config.ts /src/public /src/src /tmp/
               cd /tmp
