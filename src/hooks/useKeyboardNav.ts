@@ -123,8 +123,8 @@ export interface UseKeyboardNavOptions {
   listVisible: boolean;
   cipherIds: readonly string[];
   selectedId: string | null;
-  searchRef: RefObject<HTMLInputElement>;
-  listRef?: RefObject<HTMLElement>;
+  searchRef: RefObject<HTMLInputElement | null>;
+  listRef?: RefObject<HTMLElement | null>;
   onTogglePalette: () => void;
   onLockVault: () => void;
   onSelectCipher: (id: string) => void;

@@ -205,7 +205,7 @@ export function LoginView({
                     <input
                       id="lw-password"
                       className="input"
-                      type={showPw ? "text" : "password"}
+                      type={showPw ? "text" : ("password" as "text")}
                       autoComplete="current-password"
                       autoFocus={Boolean(initialEmail)}
                       placeholder="••••••••••••••••"

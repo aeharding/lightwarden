@@ -47,22 +47,27 @@ function gzipBitwardenWasmPlugin(): Plugin {
 export default defineConfig({
   base: "./",
   plugins: [gzipBitwardenWasmPlugin()],
-  esbuild: {
-    jsxImportSource: "preact",
-    jsx: "automatic",
+  oxc: {
+    jsx: {
+      runtime: "automatic",
+      importSource: "preact",
+    },
   },
   build: {
     target: "es2022",
     outDir: "dist",
     sourcemap: false,
-    minify: "esbuild",
+    minify: true,
     assetsInlineLimit: 4096,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (id.includes("@bitwarden/sdk-internal")) {
-            return "bitwarden-sdk";
-          }
+        codeSplitting: {
+          groups: [
+            {
+              name: "bitwarden-sdk",
+              test: /@bitwarden\/sdk-internal/,
+            },
+          ],
         },
       },
     },
