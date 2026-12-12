@@ -14,6 +14,7 @@ import {
   IconTerminal, IconTrash, IconUser, IconX,
 } from "./components/Icons";
 import { LoginView } from "./components/LoginView";
+import { SsoBridge, isSsoBridgeLocation, type WebSsoResult } from "./components/SsoBridge";
 import { applyRangeToggle, useKeyboardNav } from "./hooks/useKeyboardNav";
 import {
   cipherSubtitle, computeVaultCounts, filterCiphers, useVaultSession,
@@ -58,6 +59,13 @@ export function App({
 }: {
   initialInstanceConfig?: PartialPrefs;
 }) {
+  const [ssoPending, setSsoPending] = useState<WebSsoResult | null>(null);
+  const [onSsoBridgeRoute, setOnSsoBridgeRoute] = useState(isSsoBridgeLocation);
+  useEffect(() => {
+    const updateSsoRoute = () => setOnSsoBridgeRoute(isSsoBridgeLocation());
+    window.addEventListener("hashchange", updateSsoRoute);
+    return () => window.removeEventListener("hashchange", updateSsoRoute);
+  }, []);
   const [instanceDefaults] = useState<PartialPrefs>(initialInstanceConfig);
   const [previewOverrides, setPreviewOverrides] = useState<PartialPrefs>({});
   const [previewWelcomeImage, setPreviewWelcomeImage] = useState<string | null>(null);
@@ -207,6 +215,7 @@ export function App({
 
   const isToolView = nav.kind === "health" || nav.kind === "generator" || nav.kind === "settings";
 
+  // Bitwarden browser extension hand-off and Lightwarden web SSO use this callback route.
   // Keep the selected item scrolled into view whenever selectedId changes (e.g. via Cmd/Ctrl+K or Vault Health)
   useEffect(() => {
     if (!selectedId || isToolView) return;
@@ -374,13 +383,43 @@ export function App({
     if (c.sshKey?.publicKey) copyToClipboard(c.sshKey.publicKey, `${c.name} public key`, false);
   }, [copyToClipboard]);
 
+  if (onSsoBridgeRoute) {
+    return (
+      <SsoBridge
+        onWebCode={(result) => {
+          setSsoPending(result);
+          setOnSsoBridgeRoute(false);
+        }}
+        onCancel={() => {
+          setSsoPending(null);
+          setOnSsoBridgeRoute(false);
+        }}
+      />
+    );
+  }
+
   if (!session) {
     return (
       <>
         <LoginView
           instanceName={prefs.instanceName}
           welcomeImage={previewWelcomeImage ?? prefs.welcomeImage}
-          initialEmail={prefs.rememberEmail ? loadRememberedEmail() : ""}
+          initialEmail={ssoPending?.email ?? (prefs.rememberEmail ? loadRememberedEmail() : "")}
+          ssoPending={ssoPending ? { code: ssoPending.code, codeVerifier: ssoPending.codeVerifier, redirectUri: ssoPending.redirectUri } : undefined}
+          ssoOnly={prefs.ssoOnly}
+          onStartSso={(email) => window.location.hash = `/sso?email=${encodeURIComponent(email)}`}
+          onCancelSso={() => setSsoPending(null)}
+          onAuthenticateSso={async (params) => {
+            try {
+              const result = await vault.authenticateWithSso(params);
+              if (!result) setSsoPending(null);
+              return result;
+            } catch (err) {
+              // One-time OIDC authorization codes cannot be reused after a failed token exchange or decryption.
+              setSsoPending(null);
+              throw err;
+            }
+          }}
           theme={effectiveTheme}
           onToggleTheme={toggleTheme}
           onAuthenticate={vault.authenticate}

@@ -570,6 +570,86 @@ export function useVaultSession({
     [],
   );
 
+  const authenticateWithSso = useCallback(async (params: {
+    email: string;
+    password: string;
+    code: string;
+    codeVerifier: string;
+    redirectUri: string;
+    twoFactorToken?: string;
+    twoFactorProvider?: number;
+    rememberDevice?: boolean;
+  }): Promise<TwoFactorChallenge | null> => {
+    const deviceId = api.getDeviceIdentifier(loadPersistentDeviceId());
+    let effectiveTwoFactorToken = params.twoFactorToken;
+    let effectiveTwoFactorProvider = params.twoFactorProvider;
+    let usedRememberedToken = false;
+    if (effectiveTwoFactorToken === undefined && effectiveTwoFactorProvider === undefined) {
+      const saved2fa = loadRememberedTwoFactorToken(params.email);
+      if (saved2fa) {
+        effectiveTwoFactorToken = saved2fa;
+        effectiveTwoFactorProvider = 5;
+        usedRememberedToken = true;
+      }
+    }
+    const loginRes = await api.loginWithSsoCode({
+      email: params.email,
+      code: params.code,
+      codeVerifier: params.codeVerifier,
+      redirectUri: params.redirectUri,
+      twoFactorToken: effectiveTwoFactorToken,
+      twoFactorProvider: effectiveTwoFactorProvider,
+      twoFactorRemember: usedRememberedToken ? false : Boolean(params.rememberDevice),
+      deviceIdentifier: deviceId,
+    });
+    if (loginRes.kind === "twoFactor") {
+      if (usedRememberedToken) {
+        clearRememberedTwoFactorToken(params.email);
+        return { ...loginRes.challenge, errorDescription: undefined };
+      }
+      return loginRes.challenge;
+    }
+    const token = loginRes.token;
+    if (params.rememberDevice && token.TwoFactorToken) {
+      savePersistentDeviceId(deviceId);
+      saveRememberedTwoFactorToken(params.email, token.TwoFactorToken);
+    }
+    const rawSync = await api.syncVault(token.access_token);
+    const pre = await api.prelogin(params.email);
+    const tokenKdf = buildKdfConfig({
+      kdf: token.Kdf ?? pre.kdf,
+      kdfIterations: token.KdfIterations ?? pre.kdfIterations,
+      kdfMemory: token.KdfMemory ?? pre.kdfMemory,
+      kdfParallelism: token.KdfParallelism ?? pre.kdfParallelism,
+    });
+    const cryptoSession = await createVaultCryptoSession({
+      userId: rawSync.profile.id,
+      email: rawSync.profile.email || params.email,
+      password: params.password,
+      kdf: tokenKdf,
+      encryptedUserKey: rawSync.profile.key || token.Key,
+      encryptedPrivateKey: rawSync.profile.privateKey ?? token.PrivateKey ?? null,
+    });
+    let vault: VaultState;
+    try {
+      vault = await decryptSyncPayload(cryptoSession, rawSync);
+    } catch (err) {
+      cryptoSession.destroy();
+      throw err;
+    }
+    sessionRef.current?.crypto.destroy();
+    const nextSession: ActiveSession = {
+      accessToken: token.access_token,
+      refreshToken: token.refresh_token,
+      crypto: cryptoSession,
+      vault,
+    };
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+    onUnlockedRef.current?.(vault);
+    return null;
+  }, []);
+
   const saveCipher = useCallback(
     async (view: CipherView, isNew: boolean): Promise<string | undefined> => {
       const active = sessionRef.current;
@@ -878,6 +958,7 @@ export function useVaultSession({
     session,
     syncing,
     authenticate,
+    authenticateWithSso,
     requestEmail2fa,
     refreshVault,
     lockVault,

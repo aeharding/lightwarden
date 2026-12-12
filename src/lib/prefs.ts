@@ -25,6 +25,7 @@ export interface LightwardenPrefs {
   density: DensityPref;
   showMnemonics: boolean;
   rememberEmail: boolean;
+  ssoOnly: boolean;
   autoLockMinutes: number;
   clipboardClearSeconds: number;
   generator: GeneratorPrefs;
@@ -58,6 +59,7 @@ export const BUILT_IN_PREFS: LightwardenPrefs = {
   density: "comfortable",
   showMnemonics: true,
   rememberEmail: false,
+  ssoOnly: false,
   autoLockMinutes: 15,
   clipboardClearSeconds: 30,
   generator: {
@@ -131,6 +133,7 @@ export function sanitizePartialPrefs(raw: unknown): PartialPrefs {
   }
   if (typeof obj.showMnemonics === "boolean") out.showMnemonics = obj.showMnemonics;
   if (typeof obj.rememberEmail === "boolean") out.rememberEmail = obj.rememberEmail;
+  if (typeof obj.ssoOnly === "boolean") out.ssoOnly = obj.ssoOnly;
 
   const lockMin = clampInt(obj.autoLockMinutes, 0, 240);
   if (lockMin !== undefined) out.autoLockMinutes = lockMin;

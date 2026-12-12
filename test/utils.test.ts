@@ -324,3 +324,67 @@ test("Security invariants: attachment URL origin check, Bidi filename sanitizati
     ),
   );
 });
+
+import { parseBrowserSsoRequest, parseDesktopSsoRequest } from "../src/lib/sso.ts";
+
+test("SSO request parsing enforces strict redirect URI, clientId, and PKCE S256 validation", () => {
+  const validChallenge = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"; // 43 base64url chars
+  const origin = "https://vault.home.arpa";
+
+  // Browser extension request (including legacy "brow" alias)
+  const brow = parseBrowserSsoRequest(
+    `#/sso?clientId=brow&state=abc:clientId=browser&codeChallenge=${validChallenge}&redirectUri=${encodeURIComponent(origin + "/sso-connector.html")}&identifier=org1`,
+    origin,
+  );
+  assert.equal(brow.clientId, "browser");
+  assert.equal(brow.redirectUri, "https://vault.home.arpa/sso-connector.html");
+  assert.equal(brow.identifier, "org1");
+
+  // Browser rejects cross-origin redirectUri, wrong path, or invalid PKCE challenge
+  assert.throws(() =>
+    parseBrowserSsoRequest(
+      `#/sso?clientId=browser&state=s1&codeChallenge=${validChallenge}&redirectUri=https://evil.example/sso-connector.html`,
+      origin,
+    ),
+  );
+  assert.throws(() =>
+    parseBrowserSsoRequest(
+      `#/sso?clientId=browser&state=s1&codeChallenge=${validChallenge}&redirectUri=${encodeURIComponent(origin + "/other.html")}`,
+      origin,
+    ),
+  );
+  assert.throws(() =>
+    parseBrowserSsoRequest(
+      `#/sso?clientId=browser&state=s1&codeChallenge=too-short&redirectUri=${encodeURIComponent(origin + "/sso-connector.html")}`,
+      origin,
+    ),
+  );
+
+  // Desktop request supports bitwarden://sso-callback, localhost 8065..8070, and double-encoded redirectUri
+  const deskCustom = parseDesktopSsoRequest(
+    `#/sso?clientId=desktop&state=d1&codeChallenge=${validChallenge}&redirectUri=${encodeURIComponent(encodeURIComponent("bitwarden://sso-callback"))}`,
+  );
+  assert.equal(deskCustom.clientId, "desktop");
+  assert.equal(deskCustom.redirectUri, "bitwarden://sso-callback");
+
+  const deskLocal = parseDesktopSsoRequest(
+    `#/sso?clientId=desktop&state=d2&code_challenge=${validChallenge}&redirect_uri=${encodeURIComponent("http://localhost:8067")}`,
+  );
+  assert.equal(deskLocal.redirectUri, "http://localhost:8067");
+
+  // Desktop rejects out-of-range localhost ports or external origins
+  assert.throws(() =>
+    parseDesktopSsoRequest(
+      `#/sso?clientId=desktop&state=d3&codeChallenge=${validChallenge}&redirectUri=${encodeURIComponent("http://localhost:8071")}`,
+    ),
+  );
+  assert.throws(() =>
+    parseDesktopSsoRequest(
+      `#/sso?clientId=desktop&state=d4&codeChallenge=${validChallenge}&redirectUri=https://evil.example/cb`,
+    ),
+  );
+
+  // ssoOnly preference sanitization
+  assert.deepEqual(sanitizePartialPrefs({ ssoOnly: true }), { ssoOnly: true });
+  assert.deepEqual(sanitizePartialPrefs({ ssoOnly: "yes" }), {});
+});
