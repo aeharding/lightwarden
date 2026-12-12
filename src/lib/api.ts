@@ -191,6 +191,58 @@ export async function loginWithPassword(params: {
   return { kind: "ok", token: body as unknown as TokenResponse };
 }
 
+export async function loginWithSsoCode(params: {
+  email: string;
+  code: string;
+  codeVerifier: string;
+  redirectUri: string;
+  twoFactorToken?: string;
+  twoFactorProvider?: number;
+  twoFactorRemember?: boolean;
+  deviceIdentifier?: string;
+}): Promise<LoginResult> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const form = new URLSearchParams();
+  form.set("scope", "api offline_access");
+  form.set("client_id", "web");
+  form.set("deviceType", "9");
+  form.set("deviceIdentifier", getDeviceIdentifier(params.deviceIdentifier));
+  form.set("deviceName", "Lightwarden Web");
+  form.set("grant_type", "authorization_code");
+  form.set("code", params.code);
+  form.set("code_verifier", params.codeVerifier);
+  form.set("redirect_uri", params.redirectUri);
+  if (params.twoFactorToken !== undefined && params.twoFactorProvider !== undefined) {
+    form.set("twoFactorToken", params.twoFactorToken);
+    form.set("twoFactorProvider", String(params.twoFactorProvider));
+    form.set("twoFactorRemember", params.twoFactorRemember ? "1" : "0");
+  }
+  const res = await fetch("/identity/connect/token", {
+    method: "POST",
+    headers: {
+      ...CLIENT_HEADERS,
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+      "Auth-Email": encodeAuthEmailHeader(normalizedEmail),
+    },
+    body: form.toString(),
+  });
+  const body = (await parseJsonSafe(res)) as Record<string, unknown> | null;
+  if (res.status === 400 && body && body.TwoFactorProviders2) {
+    const providersObj = body.TwoFactorProviders2 as Record<string, Record<string, unknown> | null>;
+    return { kind: "twoFactor", challenge: {
+      required: true,
+      providers: Object.keys(providersObj).map(Number).filter((n) => !Number.isNaN(n)),
+      providersData: providersObj,
+      errorDescription: typeof body.error_description === "string" ? body.error_description : undefined,
+    } };
+  }
+  if (!res.ok || !body || typeof body.access_token !== "string") {
+    throw new ApiError(extractErrorMessage(body, `SSO sign in failed (${res.status})`), res.status, body);
+  }
+  return { kind: "ok", token: body as unknown as TokenResponse };
+}
+
 export async function refreshAccessToken(
   refreshToken: string,
   baseUrl = "",

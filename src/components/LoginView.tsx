@@ -5,6 +5,11 @@ import { FeatherVaultLogo } from "./FeatherVaultLogo";
 import { IconEye, IconEyeOff, IconKey, IconLock, IconMoon, IconSun } from "./Icons";
 
 interface LoginViewProps {
+  ssoPending?: { code: string; codeVerifier: string; redirectUri: string };
+  ssoOnly?: boolean;
+  onStartSso?: (email: string) => void;
+  onCancelSso?: () => void;
+  onAuthenticateSso?: (params: { email: string; password: string; code: string; codeVerifier: string; redirectUri: string; twoFactorToken?: string; twoFactorProvider?: number; rememberDevice?: boolean }) => Promise<TwoFactorChallenge | null>;
   instanceName: string;
   welcomeImage: string;
   initialEmail?: string;
@@ -32,6 +37,11 @@ const PROVIDER_PRIORITY = [7, 0, 3, 1];
 export function LoginView({
   instanceName,
   welcomeImage,
+  ssoPending,
+  ssoOnly = false,
+  onStartSso,
+  onCancelSso,
+  onAuthenticateSso,
   initialEmail = "",
   theme,
   onToggleTheme,
@@ -54,8 +64,8 @@ export function LoginView({
   const autoTriggeredWebAuthnRef = useRef<TwoFactorChallenge | null>(null);
 
   useEffect(() => {
-    if (initialEmail && !email) setEmail(initialEmail);
-  }, [initialEmail]);
+    if (initialEmail && (!email || ssoPending)) setEmail(initialEmail);
+  }, [initialEmail, ssoPending]);
 
   useEffect(() => {
     setWelcomeFailed(false);
@@ -85,13 +95,21 @@ export function LoginView({
     setBusy(true);
     try {
       const assertionJson = await runWebAuthnAssertion(activeChallenge.providersData["7"]);
-      const nextChallenge = await onAuthenticate({
+      const webAuthnParams = {
         email: email.trim(),
         password,
         twoFactorProvider: 7,
         twoFactorToken: assertionJson,
         rememberDevice,
-      });
+      };
+      const nextChallenge = ssoPending && onAuthenticateSso
+        ? await onAuthenticateSso({
+            ...webAuthnParams,
+            code: ssoPending.code,
+            codeVerifier: ssoPending.codeVerifier,
+            redirectUri: ssoPending.redirectUri,
+          })
+        : await onAuthenticate(webAuthnParams);
       if (nextChallenge) {
         autoTriggeredWebAuthnRef.current = nextChallenge;
         setChallenge(nextChallenge);
@@ -135,6 +153,14 @@ export function LoginView({
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
     setError(null);
+    if (ssoOnly && !ssoPending && !challenge && onStartSso) {
+      if (!email.trim()) {
+        setError("Enter your email address to continue with SSO.");
+        return;
+      }
+      onStartSso(email.trim());
+      return;
+    }
     if (!email.trim() || !password) {
       setError("Enter your email and master password.");
       return;
@@ -157,13 +183,16 @@ export function LoginView({
 
     setBusy(true);
     try {
-      const nextChallenge = await onAuthenticate({
+      const authParams = {
         email: email.trim(),
         password,
         twoFactorToken: challenge ? normalizedToken : undefined,
         twoFactorProvider: challenge ? selectedProvider : undefined,
         rememberDevice: challenge ? rememberDevice : false,
-      });
+      };
+      const nextChallenge = ssoPending && onAuthenticateSso
+        ? await onAuthenticateSso({ ...authParams, code: ssoPending.code, codeVerifier: ssoPending.codeVerifier, redirectUri: ssoPending.redirectUri })
+        : await onAuthenticate(authParams);
       if (nextChallenge) {
         const wasChallenged = Boolean(challenge);
         if (wasChallenged) {
@@ -203,7 +232,7 @@ export function LoginView({
               <p className="auth-subtitle">
                 {challenge
                   ? "Verify your second factor to unlock"
-                  : "Sign in to unlock your vault"}
+                  : ssoPending ? "SSO complete — enter your master password to unlock" : ssoOnly ? "Sign in with SSO" : "Sign in to unlock your vault"}
               </p>
             </div>
           </div>
@@ -234,11 +263,11 @@ export function LoginView({
                     placeholder="you@example.com"
                     value={email}
                     onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
-                    disabled={busy}
+                    disabled={busy || Boolean(ssoPending)}
                   />
                 </div>
 
-                <div className="field">
+                {(!ssoOnly || ssoPending) && <div className="field">
                   <label htmlFor="lw-password">Master password</label>
                   <div className="input-with-btn">
                     <input
@@ -263,7 +292,7 @@ export function LoginView({
                       {showPw ? <IconEyeOff size={18} /> : <IconEye size={18} />}
                     </button>
                   </div>
-                </div>
+                </div>}
               </>
             ) : (
               <>
@@ -351,31 +380,65 @@ export function LoginView({
               </>
             )}
 
-            <button type="submit" className="btn btn-primary btn-full" disabled={busy}>
-              {isWebAuthnSelected ? <IconKey size={15} /> : <IconLock size={15} />}
-              {busy
-                ? isWebAuthnSelected
-                  ? "Touch your security key…"
-                  : "Deriving keys & unlocking…"
-                : isWebAuthnSelected
-                  ? "Use Security Key"
-                  : challenge
-                    ? "Verify & Unlock"
-                    : "Unlock Vault"}
-            </button>
+            {(!ssoOnly || ssoPending || challenge) && (
+              <button type="submit" className="btn btn-primary btn-full" disabled={busy}>
+                {isWebAuthnSelected ? <IconKey size={15} /> : <IconLock size={15} />}
+                {busy
+                  ? isWebAuthnSelected
+                    ? "Touch your security key…"
+                    : "Deriving keys & unlocking…"
+                  : isWebAuthnSelected
+                    ? "Use Security Key"
+                    : challenge
+                      ? "Verify & Unlock"
+                      : "Unlock Vault"}
+              </button>
+            )}
+
+            {!challenge && !ssoPending && onStartSso && (
+              <button
+                type="button"
+                className={ssoOnly ? "btn btn-primary btn-full" : "btn btn-full"}
+                disabled={busy}
+                onClick={() => {
+                  if (!email.trim()) { setError("Enter your email address to continue with SSO."); return; }
+                  onStartSso(email.trim());
+                }}
+              >
+                Continue with SSO
+              </button>
+            )}
+
+            {ssoPending && onCancelSso && !challenge && (
+              <button type="button" className="btn btn-ghost btn-full" disabled={busy} onClick={() => {
+                setChallenge(null);
+                setTwoFactorToken("");
+                setError(null);
+                onCancelSso();
+              }}>
+                Cancel
+              </button>
+            )}
 
             {challenge && (
               <button
                 type="button"
                 className="btn btn-ghost btn-full"
                 onClick={() => {
-                  setChallenge(null);
-                  setTwoFactorToken("");
-                  setError(null);
+                  if (ssoPending) {
+                    setChallenge(null);
+                    setTwoFactorToken("");
+                    setError(null);
+                    onCancelSso?.();
+                  } else {
+                    setChallenge(null);
+                    setTwoFactorToken("");
+                    setError(null);
+                  }
                 }}
                 disabled={busy}
               >
-                Back to password
+                {ssoPending ? "Cancel" : "Back to password"}
               </button>
             )}
           </form>
