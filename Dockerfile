@@ -5,7 +5,7 @@
 #   - standard (default): FROM scratch + byte-for-byte unmodified official Vaultwarden
 
 # 1. Build the ultralight Lightwarden frontend on the native builder architecture
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS frontend
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS frontend
 WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
@@ -36,7 +36,7 @@ RUN ! ldd /vaultwarden 2>&1 | grep -q '=>' \
     && chmod 1777 /empty-tmp
 
 # 4. Pinned official UPX 5.0.2 binary (verified by SHA-256; zero unpinned apk add)
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS upx-tool
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS upx-tool
 ARG BUILDARCH
 ARG UPX_VERSION=5.0.2
 ARG UPX_SHA256_AMD64=ddc2654063fe4dc80d95b420788494e4db078ebb01a650692d623b5a9906e61e
