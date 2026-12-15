@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none';"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Bitwarden WebAuthn Connector</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/connector.css" />
+    <script src="/webauthn-connector-lib.js" defer></script>
+    <script src="/webauthn-fallback-connector.js" defer></script>
+  </head>
+  <body class="connector-page">
+    <main class="card">
+      <div class="brand">
+        <img src="/favicon.svg" alt="" />
+        <span>Lightwarden</span>
+      </div>
+      <h1>Verify your identity</h1>
+      <p class="subtitle">
+        Insert and touch your hardware security key to finish signing in to Bitwarden.
+      </p>
+      <p id="msg" class="msg hidden" role="status" aria-live="polite"></p>
+      <label class="remember-row" for="remember">
+        <input type="checkbox" id="remember" name="remember" />
+        <span>Don't ask again on this device for 30 days</span>
+      </label>
+      <button type="button" id="webauthn-button" class="btn">Read security key</button>
+    </main>
+  </body>
+</html>

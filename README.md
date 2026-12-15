@@ -57,7 +57,7 @@ Download `lightwarden-web-vault.tar.gz` (**~3.3 MiB** vs ~162 MB for the officia
 ## Features
 
 - **Official Bitwarden Cryptography:** PBKDF2-SHA256, Argon2id, vault & folder encryption, v2 encrypted attachments, TOTP, and password/passphrase generation all run through `@bitwarden/sdk-internal`.
-- **2FA & Hardware Keys:** WebAuthn / FIDO2 (`provider = 7`), Authenticator TOTP, YubiKey OTP, and Email 2FA.
+- **2FA & Hardware Keys:** WebAuthn / FIDO2 (`provider = 7`), Authenticator TOTP, YubiKey OTP, and Email 2FA — plus CSP-hardened Bitwarden client connectors (`/sso-connector.html`, `/webauthn-fallback-connector.html`, `/webauthn-connector.html`, `/webauthn-mobile-connector.html`, and `/redirect-connector.html`) for browser extensions, desktop, and mobile apps.
 - **Policy & Round-Trip Safety:** Enforces Master Password Re-prompt (`reprompt === 1`), organization `viewPassword === false`, Master Password re-verification on plaintext export, and preserves passkeys (`fido2Credentials`), linked fields, password history, custom fields, and attachments on edit.
 - **Fast Daily Workflow:** `⌘K` command palette, keyboard navigation & mnemonic shortcuts, Shift+click bulk move/trash/restore, drag-and-drop encrypted attachments, offline TOTP QR codes, Vault Health audit, and Bitwarden JSON export.
 

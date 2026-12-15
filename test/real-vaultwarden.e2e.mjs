@@ -25,6 +25,18 @@ if (expectConfigName) {
 
 const indexRes = await fetch(`${BASE}/`);
 assert.equal(indexRes.status, 200);
+for (const connectorPath of [
+  "/sso-connector.html",
+  "/webauthn-fallback-connector.html",
+  "/webauthn-connector.html",
+  "/webauthn-mobile-connector.html",
+  "/redirect-connector.html",
+]) {
+  const connRes = await fetch(`${BASE}${connectorPath}`);
+  assert.equal(connRes.status, 200, `Expected ${connectorPath} to return 200`);
+  const connHtml = await connRes.text();
+  assert.match(connHtml, /Content-Security-Policy/, `${connectorPath} missing CSP meta tag`);
+}
 const indexHtml = await indexRes.text();
 const jsMatch = indexHtml.match(/src="\.?\/?(assets\/index-[^"]+\.js)"/);
 assert.ok(jsMatch, "index.html missing main JS entry script");
