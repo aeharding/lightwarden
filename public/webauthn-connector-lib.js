@@ -140,16 +140,23 @@
     if (!parsed || typeof parsed !== "object" || typeof parsed.challenge !== "string") {
       throw new Error("Invalid WebAuthn challenge.");
     }
+    if (parsed.extensions == null) {
+      delete parsed.extensions;
+    }
     parsed.challenge = decodeBase64ToBytes(parsed.challenge);
     if (Array.isArray(parsed.allowCredentials)) {
       parsed.allowCredentials = parsed.allowCredentials.map((cred) => {
         if (!cred || typeof cred !== "object" || typeof cred.id !== "string") {
           throw new Error("Invalid WebAuthn credential descriptor.");
         }
-        return {
+        const normalized = {
           ...cred,
           id: decodeBase64ToBytes(cred.id),
         };
+        if (normalized.transports == null) {
+          delete normalized.transports;
+        }
+        return normalized;
       });
     }
     return parsed;
@@ -213,7 +220,6 @@
   function parseConnectorParams(search, hostname) {
     const params = new URLSearchParams(search || "");
     const rawParent = params.get("parent");
-    const parentInfo = rawParent ? validateParentOrigin(rawParent) : null;
     const rawData = params.get("data");
     if (!rawData) {
       throw new Error("No WebAuthn challenge data provided.");
@@ -254,6 +260,10 @@
       btnReturnText = safeDecodeURIComponent(wrapper.btnReturnText);
       deeplink = resolveDeeplinkCallback(params.get("deeplinkScheme"), wrapper, hostname);
     }
+
+    // Mobile deeplink flows (e.g. Bitwarden iOS passing v=2&parent=bitwarden://webauthn-callback)
+    // always return via the pinned deeplink URI and never use window.parent.postMessage.
+    const parentInfo = !deeplink && rawParent ? validateParentOrigin(rawParent) : null;
 
     if (!parentInfo && !deeplink) {
       throw new Error("No return target provided.");

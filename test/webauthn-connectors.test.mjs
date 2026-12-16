@@ -120,6 +120,44 @@ test("parseConnectorParams handles desktop file://, browser extension, and mobil
   );
   assert.equal(official.deeplink, "https://bitwarden.eu/webauthn-callback");
 
+  // Bitwarden iOS self-hosted v=2 sends parent=bitwarden://webauthn-callback alongside callbackUri
+  const iosPayload = JSON.stringify({
+    btnReturnText: "Return to app",
+    btnText: "Authenticate WebAuthn",
+    callbackUri: "bitwarden://webauthn-callback",
+    data: sampleOptionsJson,
+    headerText: "FIDO2 WebAuthn",
+  });
+  const ios = lib.parseConnectorParams(
+    `?data=${encodeURIComponent(toB64(iosPayload))}&parent=${encodeURIComponent("bitwarden://webauthn-callback")}&v=2`,
+    "vault.home.arpa",
+  );
+  assert.equal(ios.isMobile, true);
+  assert.equal(ios.deeplink, "bitwarden://webauthn-callback");
+  assert.equal(ios.parentInfo, null);
+  assert.equal(ios.headerText, "FIDO2 WebAuthn");
+  assert.equal(ios.btnText, "Authenticate WebAuthn");
+  assert.equal(ios.btnReturnText, "Return to app");
+
+  // Mobile v=1 with deeplinkScheme ignores custom-scheme parent as well
+  const mobileV1 = lib.parseConnectorParams(
+    `?v=1&deeplinkScheme=bitwarden&parent=${encodeURIComponent("bitwarden://webauthn-callback")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`,
+    "vault.home.arpa",
+  );
+  assert.equal(mobileV1.isMobile, true);
+  assert.equal(mobileV1.deeplink, "bitwarden://webauthn-callback");
+  assert.equal(mobileV1.parentInfo, null);
+
+  // Non-mobile flows still reject custom-scheme parent URLs (like bitwarden://)
+  assert.throws(
+    () =>
+      lib.parseConnectorParams(
+        `?v=1&parent=${encodeURIComponent("bitwarden://webauthn-callback")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`,
+        "vault.home.arpa",
+      ),
+    /Unsupported parent URL protocol: bitwarden:/,
+  );
+
   // Neither parent nor mobile deeplink -> rejected
   assert.throws(() =>
     lib.parseConnectorParams(`?v=1&data=${encodeURIComponent(toB64(sampleOptionsJson))}`, "vault.home.arpa"),
@@ -133,6 +171,17 @@ test("parsePublicKeyOptions & serializeAssertion match Vaultwarden webauthn-rs J
   assert.equal(opts.allowCredentials.length, 1);
   assert.ok(opts.allowCredentials[0].id instanceof Uint8Array);
   assert.deepEqual(Array.from(opts.allowCredentials[0].id), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+  // Null optional fields from native encoders (e.g. Swift/Kotlin) are stripped cleanly
+  const nullOptJson = JSON.stringify({
+    challenge: "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo",
+    rpId: "vault.home.arpa",
+    extensions: null,
+    allowCredentials: [{ type: "public-key", id: "AQIDBAUGBwgJCgsMDQ4PEA", transports: null }],
+  });
+  const nullOpts = lib.parsePublicKeyOptions(nullOptJson);
+  assert.equal("extensions" in nullOpts, false);
+  assert.equal("transports" in nullOpts.allowCredentials[0], false);
 
   const fakeCred = {
     id: "AQIDBA",

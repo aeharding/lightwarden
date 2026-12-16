@@ -19,6 +19,13 @@
     msgEl.classList.add("err");
   }
 
+  function clearError() {
+    if (!msgEl) return;
+    msgEl.textContent = "";
+    msgEl.classList.remove("err", "ok");
+    msgEl.classList.add("hidden");
+  }
+
   function setButtonReady() {
     if (!btnEl || !config) return;
     btnEl.disabled = false;
@@ -75,6 +82,7 @@
       return;
     }
     inFlight = true;
+    clearError();
     setButtonAwaiting();
     try {
       const credential = await navigator.credentials.get({ publicKey: publicKeyOptions });
