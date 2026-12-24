@@ -5,7 +5,7 @@
 #   - standard (default): FROM scratch + byte-for-byte unmodified official Vaultwarden
 
 # 1. Build the ultralight Lightwarden frontend on the native builder architecture
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS frontend
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS frontend
 WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
@@ -29,14 +29,14 @@ FROM scratch AS web-vault-tarball
 COPY --from=web-vault-tarball-build /out/lightwarden-web-vault.tar.gz /lightwarden-web-vault.tar.gz
 
 # 3. Extract the official audited static Vaultwarden 1.37.5 binary + CA bundle
-FROM vaultwarden/server:1.37.5-alpine@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191 AS vaultwarden
+FROM vaultwarden/server:1.38.0-alpine@sha256:2a74f1a9c84a5c51a516e506628b0ceadc4b86d59612857a724f4a0f91aa9707 AS vaultwarden
 RUN ! ldd /vaultwarden 2>&1 | grep -q '=>' \
     && mkdir -p /empty-data /empty-tmp \
     && chmod 0700 /empty-data \
     && chmod 1777 /empty-tmp
 
 # 4. Pinned official UPX 5.0.2 binary (verified by SHA-256; zero unpinned apk add)
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS upx-tool
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS upx-tool
 ARG BUILDARCH
 ARG UPX_VERSION=5.0.2
 ARG UPX_SHA256_AMD64=ddc2654063fe4dc80d95b420788494e4db078ebb01a650692d623b5a9906e61e
