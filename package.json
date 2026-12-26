@@ -19,7 +19,7 @@
     "demo": "node test/mock-vaultwarden.mjs"
   },
   "dependencies": {
-    "@bitwarden/sdk-internal": "0.2.0-main.1293",
+    "@bitwarden/sdk-internal": "0.2.0-main.1388",
     "preact": "^11.2.0"
   },
   "devDependencies": {
