@@ -7,17 +7,18 @@
   const content = document.getElementById("content");
 
   // Remove the one-time OIDC code or error params from browser history immediately.
-  window.history.replaceState(null, "", "/sso-connector.html");
+  window.history.replaceState(null, "", window.location.pathname);
 
   if (error) {
-    const msg = error === "access_denied"
+    const safeCode = /^[a-z0-9_.-]{1,64}$/i.test(error) ? error : "sso_error";
+    const msg = safeCode === "access_denied"
       ? "SSO sign-in was cancelled."
-      : (errorDescription || `SSO sign-in failed (${error}).`);
+      : `SSO sign-in failed (${safeCode}).`;
     if (state && state.includes(":clientId=browser")) {
       if (content) content.textContent = `${msg} Close this tab and try again from the extension.`;
       return;
     }
-    window.location.replace(`/#/sso?error=${encodeURIComponent(msg)}`);
+    window.location.replace(`/#/sso?error=${encodeURIComponent(safeCode)}`);
     return;
   }
 

@@ -7,17 +7,23 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: upstream-tracker
   cancel-in-progress: false
 
 jobs:
-  check-upstream:
-    name: Check Vaultwarden & Bitwarden SDK Upstream Updates
+  check-and-verify:
+    name: Check & Verify Vaultwarden / Bitwarden SDK Upstream Updates
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      vw_ver: ${{ steps.check.outputs.vw_ver }}
+      vw_digest: ${{ steps.check.outputs.vw_digest }}
+      sdk_ver: ${{ steps.check.outputs.sdk_ver }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,48 +43,86 @@ jobs:
         run: |
           set -euo pipefail
           CHANGED=false
-          SUMMARY=""
+          NEW_VW_VER=""
+          NEW_VW_DIGEST=""
+          NEW_SDK_VER=""
 
-          # 1. Check latest Vaultwarden release & multi-arch alpine OCI index digest
-          CURRENT_VW=$(grep -oE 'vaultwarden/server:[0-9]+\.[0-9]+\.[0-9]+-alpine@sha256:[a-f0-9]{64}' Dockerfile | head -n1)
+          # 1. Check latest Vaultwarden release & verify multi-arch alpine OCI index digest
+          CURRENT_VW=$(grep -oE 'vaultwarden/server:[0-9]+\.[0-9]+\.[0-9]+-alpine@sha256:[a-f0-9]{64}' Dockerfile | head -n1 || true)
+          test -n "$CURRENT_VW"
           CURRENT_VW_VER=$(echo "$CURRENT_VW" | sed -E 's|vaultwarden/server:([0-9]+\.[0-9]+\.[0-9]+)-alpine.*|\1|')
           LATEST_VW_TAG=$(gh api repos/dani-garcia/vaultwarden/releases/latest --jq '.tag_name')
           LATEST_VW_VER="${LATEST_VW_TAG#v}"
+          if [[ ! "$LATEST_VW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping unexpected Vaultwarden version: ${LATEST_VW_VER}" >&2
+            LATEST_VW_VER=""
+          fi
 
-          DOCKER_TOK=$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:vaultwarden/server:pull" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).token)')
-          LATEST_VW_DIGEST=$(curl -fsSI \
-            -H "Authorization: Bearer ${DOCKER_TOK}" \
-            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
-            "https://registry-1.docker.io/v2/vaultwarden/server/manifests/${LATEST_VW_VER}-alpine" \
-            | awk -F': ' 'tolower($1)=="docker-content-digest"{gsub(/\r/,"",$2); print $2}' || true)
+          if [ -n "$LATEST_VW_VER" ]; then
+            DOCKER_TOK=$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:vaultwarden/server:pull" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).token)')
+            MANIFEST_JSON=$(mktemp)
+            MANIFEST_HDR=$(mktemp)
+            trap 'rm -f "$MANIFEST_JSON" "$MANIFEST_HDR"' EXIT
+            curl -fsSL -D "$MANIFEST_HDR" -o "$MANIFEST_JSON" \
+              -H "Authorization: Bearer ${DOCKER_TOK}" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
+              "https://registry-1.docker.io/v2/vaultwarden/server/manifests/${LATEST_VW_VER}-alpine" || true
+            LATEST_VW_DIGEST=$(awk -F': ' 'tolower($1)=="docker-content-digest"{gsub(/\r/,"",$2); print $2; exit}' "$MANIFEST_HDR" || true)
+            MULTIARCH_OK=$(node -e '
+              const fs = require("fs");
+              try {
+                const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                const list = Array.isArray(m.manifests) ? m.manifests : [];
+                const arches = new Set(list.map((x) => `${x.platform?.os}/${x.platform?.architecture}${x.platform?.variant ? "/" + x.platform.variant : ""}`));
+                console.log(arches.has("linux/amd64") && arches.has("linux/arm64") && arches.has("linux/arm/v7") ? "true" : "false");
+              } catch { console.log("false"); }
+            ' "$MANIFEST_JSON")
 
-          if [ -n "$LATEST_VW_DIGEST" ]; then
-            TARGET_VW="vaultwarden/server:${LATEST_VW_VER}-alpine@${LATEST_VW_DIGEST}"
-            if [ "$TARGET_VW" != "$CURRENT_VW" ]; then
-              sed -i "s|${CURRENT_VW}|${TARGET_VW}|g" Dockerfile
-              sed -i "s|Vaultwarden ${CURRENT_VW_VER}|Vaultwarden ${LATEST_VW_VER}|g" Dockerfile README.md
-              CHANGED=true
-              SUMMARY="${SUMMARY}- **Vaultwarden**: \`${CURRENT_VW_VER}\` -> \`${LATEST_VW_VER}\` (\`${LATEST_VW_DIGEST}\`) — https://github.com/dani-garcia/vaultwarden/releases/tag/${LATEST_VW_TAG}"$'\n'
+            if [[ "$LATEST_VW_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] && [ "$MULTIARCH_OK" = "true" ]; then
+              TARGET_VW="vaultwarden/server:${LATEST_VW_VER}-alpine@${LATEST_VW_DIGEST}"
+              if [ "$TARGET_VW" != "$CURRENT_VW" ]; then
+                node -e '
+                  const fs = require("fs");
+                  const [oldRef, newRef, oldVer, newVer] = process.argv.slice(1);
+                  for (const file of ["Dockerfile", "README.md"]) {
+                    let s = fs.readFileSync(file, "utf8");
+                    s = s.replaceAll(oldRef, newRef).replaceAll(`Vaultwarden ${oldVer}`, `Vaultwarden ${newVer}`);
+                    fs.writeFileSync(file, s);
+                  }
+                ' "$CURRENT_VW" "$TARGET_VW" "$CURRENT_VW_VER" "$LATEST_VW_VER"
+                CHANGED=true
+                NEW_VW_VER="$LATEST_VW_VER"
+                NEW_VW_DIGEST="$LATEST_VW_DIGEST"
+              fi
             fi
           fi
 
-          # 2. Check latest @bitwarden/sdk-internal on npm
+          # 2. Check latest @bitwarden/sdk-internal on npm (enforce 72h publish cooldown)
           CURRENT_SDK=$(node -p 'require("./package.json").dependencies["@bitwarden/sdk-internal"]')
           LATEST_SDK=$(npm view @bitwarden/sdk-internal version)
-          if [ -n "$LATEST_SDK" ] && [ "$LATEST_SDK" != "$CURRENT_SDK" ]; then
-            npm install --save-exact --ignore-scripts "@bitwarden/sdk-internal@${LATEST_SDK}"
-            CHANGED=true
-            SUMMARY="${SUMMARY}- **@bitwarden/sdk-internal**: \`${CURRENT_SDK}\` -> \`${LATEST_SDK}\`"$'\n'
+          if [[ "$LATEST_SDK" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?$ ]] && [ "$LATEST_SDK" != "$CURRENT_SDK" ]; then
+            SDK_OLD_ENOUGH=$(npm view @bitwarden/sdk-internal time --json | node -e '
+              const ver = process.argv[1];
+              const times = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const ts = Date.parse(times[ver] || "");
+              const ageHours = Number.isFinite(ts) ? (Date.now() - ts) / 3600000 : 0;
+              console.log(ageHours >= 72 ? "true" : "false");
+            ' "$LATEST_SDK")
+            if [ "$SDK_OLD_ENOUGH" = "true" ]; then
+              npm install --save-exact --ignore-scripts --no-audit --no-fund "@bitwarden/sdk-internal@${LATEST_SDK}"
+              CHANGED=true
+              NEW_SDK_VER="$LATEST_SDK"
+            fi
           fi
 
-          echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
           {
-            echo "summary<<EOF"
-            printf "%s" "$SUMMARY"
-            echo "EOF"
+            echo "changed=${CHANGED}"
+            echo "vw_ver=${NEW_VW_VER}"
+            echo "vw_digest=${NEW_VW_DIGEST}"
+            echo "sdk_ver=${NEW_SDK_VER}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Run full verification & real Vaultwarden E2E on upstream update
+      - name: Run full verification on upstream update
         if: steps.check.outputs.changed == 'true'
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
@@ -89,7 +133,7 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build slim image & run hardened E2E on upstream update
+      - name: Build slim image for hardened E2E
         if: steps.check.outputs.changed == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -109,32 +153,93 @@ jobs:
             --cap-add=NET_BIND_SERVICE \
             --security-opt=no-new-privileges:true \
             -p 127.0.0.1:8791:80 \
+            -e DOMAIN=http://localhost:8791 \
             -e SIGNUPS_ALLOWED=true \
             -e I_REALLY_WANT_VOLATILE_STORAGE=true \
             lightwarden:upstream-check
           trap 'docker rm -f lw-upstream-e2e >/dev/null 2>&1 || true' EXIT
+          READY=false
           for i in $(seq 1 20); do
-            curl -fsS http://127.0.0.1:8791/alive >/dev/null && break
+            if curl -fsS http://127.0.0.1:8791/alive >/dev/null; then
+              READY=true
+              break
+            fi
             sleep 0.5
           done
-          E2E_BASE_URL=http://127.0.0.1:8791 npm run test:real-vw
+          if [ "$READY" != "true" ]; then
+            echo "Upstream E2E container failed to become ready:"
+            docker logs lw-upstream-e2e || true
+            exit 1
+          fi
+          NODE_OPTIONS="--dns-result-order=ipv4first" E2E_BASE_URL=http://localhost:8791 E2E_WEBAUTHN_ORIGIN="http://localhost:8791" npm run test:real-vw
 
-      - name: Open or update upstream tracking PR
-        if: steps.check.outputs.changed == 'true'
+  open-pr:
+    name: Open Upstream Tracking PR
+    needs: check-and-verify
+    if: needs.check-and-verify.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Apply validated updates & push PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SUMMARY: ${{ steps.check.outputs.summary }}
+          NEW_VW_VER: ${{ needs.check-and-verify.outputs.vw_ver }}
+          NEW_VW_DIGEST: ${{ needs.check-and-verify.outputs.vw_digest }}
+          NEW_SDK_VER: ${{ needs.check-and-verify.outputs.sdk_ver }}
         run: |
+          set -euo pipefail
+          SUMMARY=""
+
+          if [ -n "$NEW_VW_VER" ]; then
+            [[ "$NEW_VW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$NEW_VW_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+            CURRENT_VW=$(grep -oE 'vaultwarden/server:[0-9]+\.[0-9]+\.[0-9]+-alpine@sha256:[a-f0-9]{64}' Dockerfile | head -n1)
+            CURRENT_VW_VER=$(echo "$CURRENT_VW" | sed -E 's|vaultwarden/server:([0-9]+\.[0-9]+\.[0-9]+)-alpine.*|\1|')
+            TARGET_VW="vaultwarden/server:${NEW_VW_VER}-alpine@${NEW_VW_DIGEST}"
+            node -e '
+              const fs = require("fs");
+              const [oldRef, newRef, oldVer, newVer] = process.argv.slice(1);
+              for (const file of ["Dockerfile", "README.md"]) {
+                let s = fs.readFileSync(file, "utf8");
+                s = s.replaceAll(oldRef, newRef).replaceAll(`Vaultwarden ${oldVer}`, `Vaultwarden ${newVer}`);
+                fs.writeFileSync(file, s);
+              }
+            ' "$CURRENT_VW" "$TARGET_VW" "$CURRENT_VW_VER" "$NEW_VW_VER"
+            SUMMARY="${SUMMARY}- **Vaultwarden**: \`${CURRENT_VW_VER}\` -> \`${NEW_VW_VER}\` (\`${NEW_VW_DIGEST}\`) — https://github.com/dani-garcia/vaultwarden/releases/tag/${NEW_VW_VER}"$'\n'
+          fi
+
+          if [ -n "$NEW_SDK_VER" ]; then
+            [[ "$NEW_SDK_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?$ ]]
+            CURRENT_SDK=$(node -p 'require("./package.json").dependencies["@bitwarden/sdk-internal"]')
+            npm install --save-exact --ignore-scripts --no-audit --no-fund "@bitwarden/sdk-internal@${NEW_SDK_VER}"
+            SUMMARY="${SUMMARY}- **@bitwarden/sdk-internal**: \`${CURRENT_SDK}\` -> \`${NEW_SDK_VER}\`"$'\n'
+          fi
+
           BRANCH="chore/upstream-update"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" fetch origin "$BRANCH" 2>/dev/null || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
           git add Dockerfile README.md package.json package-lock.json
           git commit -m "chore(upstream): bump Vaultwarden / Bitwarden SDK"
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force-with-lease origin "$BRANCH"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push --force-with-lease origin "$BRANCH"
+
           BODY=$(cat <<EOF
-          Automated upstream update (pre-verified with \`npm test\` and hardened real Vaultwarden E2E):
+          Automated upstream update (pre-verified with \`npm test\` and hardened real Vaultwarden E2E in an isolated read-only job):
 
           ${SUMMARY}
           Merge when ready, then tag the next immutable release (\`vX.Y.Z\`).

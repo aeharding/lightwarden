@@ -388,3 +388,217 @@ test("SSO request parsing enforces strict redirect URI, clientId, and PKCE S256 
   assert.deepEqual(sanitizePartialPrefs({ ssoOnly: true }), { ssoOnly: true });
   assert.deepEqual(sanitizePartialPrefs({ ssoOnly: "yes" }), {});
 });
+
+import nodeCrypto from "node:crypto";
+import * as bwNode from "@bitwarden/sdk-internal/node/bitwarden_wasm_internal.js";
+import {
+  createWebAuthnCredential,
+  enableWebAuthnCredentialEncryption,
+  loginWithPasskey,
+} from "../src/lib/api.ts";
+import {
+  buildAccountCryptographicState,
+  derivePrfSymmetricKey,
+  getPasskeyPrfSalt,
+  normalizeV2UpgradeToken,
+} from "../src/lib/passkeyCrypto.ts";
+import {
+  parseWebAuthnCreationOptions,
+  serializeAssertionObjectForVaultwarden,
+  serializeAttestationObjectForVaultwarden,
+} from "../src/lib/webauthn.ts";
+
+test("Passkey PRF salt, HKDF-Expand stretching, PureCrypto keyset roundtrip, and PRF leak prevention", async () => {
+  // 1. Canonical Bitwarden salt: SHA-256("passwordless-login")
+  const salt = await getPasskeyPrfSalt();
+  const expectedSalt = nodeCrypto.createHash("sha256").update("passwordless-login").digest();
+  assert.deepEqual(Buffer.from(salt), expectedSalt);
+
+  // 2. Canonical Bitwarden HKDF-Expand: HMAC-SHA256(prf, "enc"||0x01) || HMAC-SHA256(prf, "mac"||0x01)
+  const fakePrf = nodeCrypto.randomBytes(32);
+  const stretched = await derivePrfSymmetricKey(fakePrf);
+  assert.equal(stretched.byteLength, 64);
+  const expectedEnc = nodeCrypto
+    .createHmac("sha256", fakePrf)
+    .update(Buffer.concat([Buffer.from("enc"), Buffer.from([1])]))
+    .digest();
+  const expectedMac = nodeCrypto
+    .createHmac("sha256", fakePrf)
+    .update(Buffer.concat([Buffer.from("mac"), Buffer.from([1])]))
+    .digest();
+  assert.deepEqual(Buffer.from(stretched), Buffer.concat([expectedEnc, expectedMac]));
+
+  // Rejects short PRF outputs (< 32 bytes)
+  await assert.rejects(() => derivePrfSymmetricKey(new Uint8Array(16)));
+
+  // 3. Bitwarden PureCrypto PasskeyPrf keyset wrap -> unwrap roundtrip (matches VW validate_prf_key)
+  const userKey = bwNode.PureCrypto.make_user_key_aes256_cbc_hmac();
+  const priv = bwNode.PureCrypto.make_public_key_encryption_private_key(
+    bwNode.PublicKeyEncryptionAlgorithm.RsaOaepSha1,
+  );
+  const pub = bwNode.PureCrypto.derive_public_key_encryption_public_key(priv);
+  const encryptedPrivateKey = bwNode.PureCrypto.wrap_public_key_encryption_private_key(priv, stretched);
+  const encryptedPublicKey = bwNode.PureCrypto.wrap_public_key_encryption_public_key(pub, userKey);
+  const encryptedUserKey = String(
+    bwNode.PureCrypto.encapsulate_key_unsigned(
+      Buffer.from(userKey).toString("base64"),
+      Buffer.from(pub).toString("base64"),
+      bwNode.UnsignedSharedKeyNamespace.PasskeyPrf,
+    ),
+  );
+  assert.ok(encryptedUserKey.startsWith("4.") && encryptedUserKey.length <= 2000);
+  assert.ok(encryptedPublicKey.startsWith("2.") && encryptedPublicKey.length <= 2000);
+  assert.ok(encryptedPrivateKey.startsWith("2.") && encryptedPrivateKey.length <= 2000);
+
+  const unwrappedPriv = bwNode.PureCrypto.unwrap_public_key_encryption_private_key(
+    encryptedPrivateKey,
+    stretched,
+  );
+  const unwrappedUserKeyB64 = String(
+    bwNode.PureCrypto.decapsulate_key_unsigned(
+      encryptedUserKey,
+      unwrappedPriv,
+      bwNode.UnsignedSharedKeyNamespace.PasskeyPrf,
+    ),
+  );
+  assert.equal(unwrappedUserKeyB64, Buffer.from(userKey).toString("base64"));
+
+  // 4. Assertion serializer MUST strip prf extension so PRF secret never leaves the browser
+  const credWithPrf = {
+    id: "cred-id-1",
+    rawId: new Uint8Array([1, 2, 3]).buffer,
+    type: "public-key",
+    response: {
+      authenticatorData: new Uint8Array([4, 5]).buffer,
+      clientDataJSON: new Uint8Array([6, 7]).buffer,
+      signature: new Uint8Array([8, 9]).buffer,
+      userHandle: new Uint8Array([10, 11]).buffer,
+    },
+    getClientExtensionResults: () => ({
+      prf: { enabled: true, results: { first: fakePrf.buffer } },
+      largeBlob: { blob: new Uint8Array([1, 2, 3]).buffer },
+      hmacGetSecret: { output1: new Uint8Array([4, 5, 6]).buffer },
+      credProps: { rk: true },
+    }),
+  } as unknown as PublicKeyCredential;
+  const serializedAssert = serializeAssertionObjectForVaultwarden(credWithPrf);
+  assert.equal("prf" in (serializedAssert.extensions as Record<string, unknown>), false);
+  assert.equal("largeBlob" in (serializedAssert.extensions as Record<string, unknown>), false);
+  assert.equal("hmacGetSecret" in (serializedAssert.extensions as Record<string, unknown>), false);
+  assert.deepEqual(serializedAssert.extensions, { credProps: { rk: true } });
+  assert.equal(
+    (serializedAssert.response as Record<string, unknown>).userHandle,
+    bytesToBase64Url(new Uint8Array([10, 11])),
+  );
+
+  // 5. API helpers fail closed if a caller ever attempts to transmit prf extensions
+  await assert.rejects(() =>
+    loginWithPasskey({
+      token: "tok",
+      deviceResponse: { extensions: { prf: { results: { first: "SECRET" } } } },
+    }),
+  );
+  await assert.rejects(() =>
+    createWebAuthnCredential("access", {
+      name: "Bad",
+      token: "tok",
+      deviceResponse: { extensions: { prf: {} } },
+      supportsPrf: true,
+    }),
+  );
+  await assert.rejects(() =>
+    enableWebAuthnCredentialEncryption("access", {
+      token: "tok",
+      deviceResponse: { extensions: { prf: {} } },
+      encryptedUserKey,
+      encryptedPublicKey,
+      encryptedPrivateKey,
+    }),
+  );
+
+  // 6. Creation options & attestation serialization (no extensions sent)
+  const createOpts = parseWebAuthnCreationOptions({
+    rp: { name: "Vault", id: "vault.example.com" },
+    user: {
+      id: bytesToBase64Url(new Uint8Array([1, 2, 3, 4])),
+      name: "u@example.com",
+      displayName: "User",
+    },
+    challenge: bytesToBase64Url(new Uint8Array([5, 6, 7, 8])),
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+    excludeCredentials: [{ id: bytesToBase64Url(new Uint8Array([9, 10])), type: "public-key" }],
+    authenticatorSelection: { residentKey: "required", userVerification: "required" },
+  });
+  assert.equal(createOpts.rp.id, "vault.example.com");
+  assert.equal(createOpts.excludeCredentials?.length, 1);
+
+  const fakeAttest = {
+    id: "new-cred",
+    rawId: new Uint8Array([7, 8]).buffer,
+    type: "public-key",
+    response: {
+      attestationObject: new Uint8Array([1, 2, 3]).buffer,
+      clientDataJSON: new Uint8Array([4, 5, 6]).buffer,
+    },
+    getClientExtensionResults: () => ({ prf: { enabled: true } }),
+  } as unknown as PublicKeyCredential;
+  const serializedAttest = serializeAttestationObjectForVaultwarden(fakeAttest);
+  assert.equal("extensions" in serializedAttest, false);
+
+  // 7. Account cryptographic state builder handles V1, V2 camelCase, V2 PascalCase, upgradeToken, and V2 blob ciphers
+  const v1 = buildAccountCryptographicState({ encryptedPrivateKey: "2.priv" });
+  assert.deepEqual(v1, { V1: { private_key: "2.priv" } });
+
+  const v2Camel = buildAccountCryptographicState({
+    accountKeys: {
+      publicKeyEncryptionKeyPair: {
+        wrappedPrivateKey: "2.v2priv",
+        signedPublicKey: "signed-pub",
+      },
+      signatureKeyPair: { wrappedSigningKey: "2.sigkey" },
+      securityState: { securityState: "sec-state-v2", securityVersion: 2 },
+    },
+  });
+  const v2Pascal = buildAccountCryptographicState({
+    accountKeys: {
+      PublicKeyEncryptionKeyPair: {
+        WrappedPrivateKey: "2.v2priv",
+        SignedPublicKey: "signed-pub",
+      },
+      SignatureKeyPair: { WrappedSigningKey: "2.sigkey" },
+      SecurityState: { SecurityState: "sec-state-v2", SecurityVersion: 2 },
+    },
+  });
+  assert.deepEqual(v2Camel, v2Pascal);
+  assert.deepEqual(v2Camel, {
+    V2: {
+      private_key: "2.v2priv",
+      signed_public_key: "signed-pub",
+      signing_key: "2.sigkey",
+      security_state: "sec-state-v2",
+    },
+  });
+
+  assert.deepEqual(
+    normalizeV2UpgradeToken({ WrappedUserKey1: "7.k1", WrappedUserKey2: "2.k2" }),
+    { wrapped_user_key_1: "7.k1", wrapped_user_key_2: "2.k2" },
+  );
+
+  // V2 blob-encrypted cipher serialization preserves data & encryptedByKeyId without nulling V1 fields
+  const v2BlobPayload = serializeCipherForVaultwarden(
+    {
+      type: 1,
+      key: "7.cose-key",
+      data: '{"format_version":1,"envelope":"abc"}',
+      favorite: true,
+      reprompt: 0,
+    } as never,
+    "user-1",
+    undefined,
+    "deadbeef",
+  );
+  assert.equal(v2BlobPayload.data, '{"format_version":1,"envelope":"abc"}');
+  assert.equal(v2BlobPayload.encryptedByKeyId, "deadbeef");
+  assert.equal("name" in v2BlobPayload, false);
+  assert.equal("login" in v2BlobPayload, false);
+});

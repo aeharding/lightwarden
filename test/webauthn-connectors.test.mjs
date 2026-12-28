@@ -44,25 +44,39 @@ const sampleOptionsJson = JSON.stringify({
 
 test("parseFallbackParams handles v1 and legacy v0 payloads and enforces parent URL allowlist", () => {
   const v1Search = `?v=1&locale=en-US&parent=${encodeURIComponent("moz-extension://11111111-2222-3333-4444-555555555555")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`;
-  const v1 = lib.parseFallbackParams(v1Search);
+  const v1 = lib.parseFallbackParams(v1Search, "https://vault.home.arpa");
   assert.equal(v1.locale, "en-US");
   assert.equal(v1.parentInfo.targetOrigin, "moz-extension://11111111-2222-3333-4444-555555555555");
   assert.equal(v1.rawOptionsJson, sampleOptionsJson);
 
   const v0Payload = JSON.stringify({ data: sampleOptionsJson });
   const v0Search = `?parent=${encodeURIComponent("https://vault.home.arpa")}&data=${encodeURIComponent(toB64(v0Payload))}`;
-  const v0 = lib.parseFallbackParams(v0Search);
+  const v0 = lib.parseFallbackParams(v0Search, "https://vault.home.arpa");
   assert.equal(v0.parentInfo.targetOrigin, "https://vault.home.arpa");
   assert.equal(v0.rawOptionsJson, sampleOptionsJson);
 
-  // Reject missing parent, missing data, and dangerous parent protocols
-  assert.throws(() => lib.parseFallbackParams(`?v=1&data=${encodeURIComponent(toB64(sampleOptionsJson))}`));
-  assert.throws(() => lib.parseFallbackParams(`?v=1&parent=${encodeURIComponent("https://vault.home.arpa")}`));
+  // Reject cross-origin HTTPS parent, missing parent, missing data, and dangerous parent protocols
   assert.throws(() =>
-    lib.parseFallbackParams(`?v=1&parent=${encodeURIComponent("javascript:alert(1)")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`),
+    lib.parseFallbackParams(
+      `?v=1&parent=${encodeURIComponent("https://evil.example")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`,
+      "https://vault.home.arpa",
+    ),
+    /Cross-origin HTTPS parent/,
   );
   assert.throws(() =>
-    lib.parseFallbackParams(`?v=1&parent=${encodeURIComponent("http://evil.example")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`),
+    lib.parseFallbackParams(
+      `?v=1&parent=${encodeURIComponent("http://localhost:9999")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`,
+      "https://vault.home.arpa",
+    ),
+    /Cross-origin HTTP parent/,
+  );
+  assert.throws(() => lib.parseFallbackParams(`?v=1&data=${encodeURIComponent(toB64(sampleOptionsJson))}`, "https://vault.home.arpa"));
+  assert.throws(() => lib.parseFallbackParams(`?v=1&parent=${encodeURIComponent("https://vault.home.arpa")}`, "https://vault.home.arpa"));
+  assert.throws(() =>
+    lib.parseFallbackParams(`?v=1&parent=${encodeURIComponent("javascript:alert(1)")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`, "https://vault.home.arpa"),
+  );
+  assert.throws(() =>
+    lib.parseFallbackParams(`?v=1&parent=${encodeURIComponent("http://evil.example")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`, "https://vault.home.arpa"),
   );
 });
 
@@ -158,9 +172,21 @@ test("parseConnectorParams handles desktop file://, browser extension, and mobil
     /Unsupported parent URL protocol: bitwarden:/,
   );
 
+  // Mobile-only connector rejects non-deeplink parent-only requests
+  assert.throws(
+    () =>
+      lib.parseConnectorParams(
+        `?v=1&parent=${encodeURIComponent("file:///app/index.html")}&data=${encodeURIComponent(toB64(sampleOptionsJson))}`,
+        "vault.home.arpa",
+        "https://vault.home.arpa",
+        true,
+      ),
+    /requires a deeplink/,
+  );
+
   // Neither parent nor mobile deeplink -> rejected
   assert.throws(() =>
-    lib.parseConnectorParams(`?v=1&data=${encodeURIComponent(toB64(sampleOptionsJson))}`, "vault.home.arpa"),
+    lib.parseConnectorParams(`?v=1&data=${encodeURIComponent(toB64(sampleOptionsJson))}`, "vault.home.arpa", "https://vault.home.arpa"),
   );
 });
 
@@ -183,11 +209,26 @@ test("parsePublicKeyOptions & serializeAssertion match Vaultwarden webauthn-rs J
   assert.equal("extensions" in nullOpts, false);
   assert.equal("transports" in nullOpts.allowCredentials[0], false);
 
+  // Reject empty/missing allowCredentials (prevents discoverable passkey abuse via 2FA connector)
+  assert.throws(() =>
+    lib.parsePublicKeyOptions(JSON.stringify({ challenge: "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo" })),
+  );
+
+  // Drop sensitive extensions like prf/largeBlob from 2FA connector options & assertion output
+  const withPrfJson = JSON.stringify({
+    challenge: "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo",
+    rpId: "vault.home.arpa",
+    allowCredentials: [{ type: "public-key", id: "AQIDBAUGBwgJCgsMDQ4PEA" }],
+    extensions: { prf: { eval: { first: "AAAA" } }, appid: "https://vault.home.arpa" },
+  });
+  const strippedOpts = lib.parsePublicKeyOptions(withPrfJson);
+  assert.deepEqual({ ...strippedOpts.extensions }, { appid: "https://vault.home.arpa" });
+
   const fakeCred = {
     id: "AQIDBA",
     rawId: new Uint8Array([1, 2, 3, 4]).buffer,
     type: "public-key",
-    getClientExtensionResults: () => ({ appid: false }),
+    getClientExtensionResults: () => ({ appid: false, prf: { results: { first: new Uint8Array([9]).buffer } } }),
     response: {
       authenticatorData: new Uint8Array([10, 20, 30]).buffer,
       clientDataJSON: new Uint8Array([123, 125]).buffer,

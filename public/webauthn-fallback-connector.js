@@ -26,7 +26,7 @@
 
   function init() {
     try {
-      parsed = lib.parseFallbackParams(window.location.search);
+      parsed = lib.parseFallbackParams(window.location.search, window.location.origin);
     } catch (err) {
       showMessage(err instanceof Error ? err.message : String(err), "err");
       if (btnEl) btnEl.disabled = true;
@@ -34,7 +34,7 @@
     }
 
     // Remove the one-time challenge parameters from browser history immediately.
-    window.history.replaceState(null, "", "/webauthn-fallback-connector.html");
+    window.history.replaceState(null, "", window.location.pathname);
 
     if (btnEl) {
       btnEl.addEventListener("click", handleVerifyClick);

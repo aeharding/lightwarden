@@ -11,8 +11,9 @@ import {
   type PresetAccent,
   type ThemePref,
 } from "../lib/prefs";
-import type { CipherView, FolderView } from "../lib/types";
+import type { CipherView, FolderView, WebAuthnCredentialItem } from "../lib/types";
 import { IconCheck, IconCopy, IconDownload, IconLock, IconRestore, IconUpload, IconX } from "./Icons";
+import { PasskeySettings } from "./PasskeySettings";
 
 interface ExportViewProps {
   email: string;
@@ -27,7 +28,23 @@ interface ExportViewProps {
   onSetPreviewWelcomeImage: (dataUrl: string | null) => void;
   onForgetRemembered2fa: () => void;
   onResetPrefs: () => void;
+  hasMasterPassword?: boolean;
   onVerifyMasterPassword: (password: string) => boolean;
+  onListPasskeys: () => Promise<WebAuthnCredentialItem[]>;
+  onEnrollPasskey: (params: {
+    name: string;
+    masterPassword: string;
+    enablePrf: boolean;
+    onStatus?: (msg: string) => void;
+  }) => Promise<WebAuthnCredentialItem>;
+  onEnablePasskeyPrf: (params: {
+    masterPassword: string;
+    onStatus?: (msg: string) => void;
+  }) => Promise<void>;
+  onDeletePasskey: (params: {
+    credentialId: string;
+    masterPassword: string;
+  }) => Promise<void>;
   onCopy: (text: string, label: string, sensitive?: boolean) => void;
   onLockNow: () => void;
 }
@@ -54,7 +71,12 @@ export function ExportView({
   onSetPreviewWelcomeImage,
   onForgetRemembered2fa,
   onResetPrefs,
+  hasMasterPassword = true,
   onVerifyMasterPassword,
+  onListPasskeys,
+  onEnrollPasskey,
+  onEnablePasskeyPrf,
+  onDeletePasskey,
   onCopy,
   onLockNow,
 }: ExportViewProps) {
@@ -156,15 +178,25 @@ export function ExportView({
     <div className="detail-inner">
       <div className="detail-header">
         <div>
-          <h2 className="detail-title">Config &amp; Export</h2>
+          <h2 className="detail-title">Settings &amp; Export</h2>
           <p className="muted">
-            Preview instance settings, generate <span className="mono">lightwarden.json</span>, or export your vault.
+            Manage passkeys, preview instance settings (<span className="mono">lightwarden.json</span>), or export your vault.
           </p>
         </div>
         <button type="button" className="btn" onClick={onLockNow}>
           <IconLock size={15} /> Lock Vault
         </button>
       </div>
+
+      {/* Passkey Login & PRF Vault Unlock (Vaultwarden 1.38+) */}
+      <PasskeySettings
+        ssoOnly={prefs.ssoOnly}
+        hasMasterPassword={hasMasterPassword}
+        onListPasskeys={onListPasskeys}
+        onEnrollPasskey={onEnrollPasskey}
+        onEnablePasskeyPrf={onEnablePasskeyPrf}
+        onDeletePasskey={onDeletePasskey}
+      />
 
       {/* Instance Config Generator (Live Preview — never saved to browser storage) */}
       <div className="card">

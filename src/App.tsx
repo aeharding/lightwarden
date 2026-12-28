@@ -18,7 +18,7 @@ import { SsoBridge, isSsoBridgeLocation, type WebSsoResult } from "./components/
 import { applyRangeToggle, useKeyboardNav } from "./hooks/useKeyboardNav";
 import {
   cipherSubtitle, computeVaultCounts, filterCiphers, useVaultSession,
-  type NavFilter, type VaultCounts,
+  type NavFilter, type PasskeyPendingUnlock, type VaultCounts,
 } from "./hooks/useVaultSession";
 import { getCipherAvatar } from "./lib/avatar";
 import {
@@ -51,15 +51,18 @@ const CIPHER_TYPES = [
 const TOOL_NAV = [
   { kind: "health", label: "Vault Health", Icon: IconShield },
   { kind: "generator", label: "Generator", Icon: IconSparkles },
-  { kind: "settings", label: "Config & Export", Icon: IconDownload },
+  { kind: "settings", label: "Settings & Export", Icon: IconDownload },
 ] as const;
 
 export function App({
   initialInstanceConfig = {},
+  serverSsoEnabled = false,
 }: {
   initialInstanceConfig?: PartialPrefs;
+  serverSsoEnabled?: boolean;
 }) {
   const [ssoPending, setSsoPending] = useState<WebSsoResult | null>(null);
+  const [passkeyPending, setPasskeyPending] = useState<PasskeyPendingUnlock | null>(null);
   const [onSsoBridgeRoute, setOnSsoBridgeRoute] = useState(isSsoBridgeLocation);
   useEffect(() => {
     const updateSsoRoute = () => setOnSsoBridgeRoute(isSsoBridgeLocation());
@@ -149,6 +152,8 @@ export function App({
   }, []);
 
   const resetUiOnLock = useCallback(() => {
+    setPasskeyPending(null);
+    setSsoPending(null);
     setSelectedId(null);
     setCheckedIds(new Set());
     setSearch("");
@@ -158,6 +163,29 @@ export function App({
     setFolderModal(null);
     setMobileMenuOpen(false);
   }, []);
+
+  // Expire pending non-PRF passkey sessions automatically (wall-clock enforced)
+  useEffect(() => {
+    if (!passkeyPending) return;
+    const expireIfDue = () => {
+      if (Date.now() >= passkeyPending.expiresAt) {
+        setPasskeyPending(null);
+        showToast("Passkey session expired — please sign in again");
+      }
+    };
+    const remaining = Math.max(0, passkeyPending.expiresAt - Date.now());
+    const timer = window.setTimeout(expireIfDue, remaining);
+    const onVis = () => {
+      if (!document.hidden) expireIfDue();
+    };
+    window.addEventListener("focus", expireIfDue);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", expireIfDue);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [passkeyPending, showToast]);
 
   const handleUnlocked = useCallback(
     (vaultState: VaultState) => {
@@ -387,10 +415,12 @@ export function App({
     return (
       <SsoBridge
         onWebCode={(result) => {
+          setPasskeyPending(null);
           setSsoPending(result);
           setOnSsoBridgeRoute(false);
         }}
         onCancel={() => {
+          setPasskeyPending(null);
           setSsoPending(null);
           setOnSsoBridgeRoute(false);
         }}
@@ -407,7 +437,14 @@ export function App({
           initialEmail={ssoPending?.email ?? (prefs.rememberEmail ? loadRememberedEmail() : "")}
           ssoPending={ssoPending ? { code: ssoPending.code, codeVerifier: ssoPending.codeVerifier, redirectUri: ssoPending.redirectUri } : undefined}
           ssoOnly={prefs.ssoOnly}
-          onStartSso={(email) => window.location.hash = `/sso?email=${encodeURIComponent(email)}`}
+          onStartSso={
+            serverSsoEnabled || prefs.ssoOnly
+              ? (email) => {
+                  setPasskeyPending(null);
+                  window.location.hash = `/sso?email=${encodeURIComponent(email)}`;
+                }
+              : undefined
+          }
           onCancelSso={() => setSsoPending(null)}
           onAuthenticateSso={async (params) => {
             try {
@@ -420,9 +457,27 @@ export function App({
               throw err;
             }
           }}
+          passkeyPending={passkeyPending}
+          onPasskeyLogin={async () => {
+            const result = await vault.authenticateWithPasskey();
+            if (result.kind === "needsMasterPassword") {
+              setPasskeyPending(result.pending);
+            } else {
+              setPasskeyPending(null);
+            }
+            return result;
+          }}
+          onCompletePasskeyUnlock={async (pending, password) => {
+            await vault.completePasskeyUnlock(pending, password);
+            setPasskeyPending(null);
+          }}
+          onCancelPasskey={() => setPasskeyPending(null)}
           theme={effectiveTheme}
           onToggleTheme={toggleTheme}
-          onAuthenticate={vault.authenticate}
+          onAuthenticate={async (params) => {
+            setPasskeyPending(null);
+            return vault.authenticate(params);
+          }}
           onRequestEmail2fa={vault.requestEmail2fa}
         />
         {toast && <div className="toast">{toast}</div>}
@@ -763,7 +818,12 @@ export function App({
                 showToast("Forgot remembered 2FA on this browser");
               }}
               onResetPrefs={resetPrefs}
+              hasMasterPassword={session.crypto.hasMasterPassword}
               onVerifyMasterPassword={(pw) => session.crypto.verifyMasterPassword(pw)}
+              onListPasskeys={vault.listPasskeys}
+              onEnrollPasskey={vault.enrollPasskey}
+              onEnablePasskeyPrf={vault.enablePasskeyPrf}
+              onDeletePasskey={vault.deletePasskey}
               onCopy={copyToClipboard}
               onLockNow={handleLockNow}
             />

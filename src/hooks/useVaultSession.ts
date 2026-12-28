@@ -12,11 +12,23 @@ import {
   buildKdfConfig,
   createVaultCryptoSession,
   deriveMasterPasswordHash,
+  getPasskeyPrfSalt,
+  unwrapUserKeyWithPrf,
   type VaultCryptoSession,
 } from "../lib/sdk";
-import type { CipherView, RawSyncResponse, TwoFactorChallenge, VaultState } from "../lib/types";
+import { runPasskeyLoginAssertion, runPasskeyRegistration } from "../lib/webauthn";
+import type {
+  CipherView,
+  PreloginResponse,
+  RawSyncResponse,
+  TokenResponse,
+  TwoFactorChallenge,
+  VaultState,
+  WebAuthnCredentialItem,
+} from "../lib/types";
 
 export interface ActiveSession {
+  readonly sessionId: number;
   accessToken: string;
   refreshToken?: string;
   crypto: VaultCryptoSession;
@@ -112,6 +124,82 @@ export interface AuthParams {
   rememberDevice?: boolean;
 }
 
+export interface PasskeyPendingUnlock {
+  email: string;
+  token: TokenResponse;
+  rawSync: RawSyncResponse;
+  expiresAt: number;
+  notice?: string;
+}
+
+export type PasskeyAuthResult =
+  | { kind: "unlocked" }
+  | { kind: "needsMasterPassword"; pending: PasskeyPendingUnlock };
+
+function resolveKdfAndSalt(
+  token: TokenResponse,
+  rawSync: RawSyncResponse,
+  fallbackPre?: PreloginResponse,
+) {
+  const syncDec = rawSync.userDecryption;
+  const tokDec = token.UserDecryptionOptions;
+  const mpUnlock =
+    syncDec?.masterPasswordUnlock ??
+    syncDec?.MasterPasswordUnlock ??
+    tokDec?.masterPasswordUnlock ??
+    tokDec?.MasterPasswordUnlock ??
+    null;
+  const mpKdf = mpUnlock?.kdf ?? mpUnlock?.Kdf ?? null;
+  const kdfType = token.Kdf ?? mpKdf?.kdfType ?? mpKdf?.KdfType ?? fallbackPre?.kdf;
+  const kdfIterations =
+    token.KdfIterations ?? mpKdf?.iterations ?? mpKdf?.Iterations ?? fallbackPre?.kdfIterations;
+  const kdfMemory =
+    token.KdfMemory ?? mpKdf?.memory ?? mpKdf?.Memory ?? fallbackPre?.kdfMemory ?? null;
+  const kdfParallelism =
+    token.KdfParallelism ??
+    mpKdf?.parallelism ??
+    mpKdf?.Parallelism ??
+    fallbackPre?.kdfParallelism ??
+    null;
+
+  const hasExplicitKdf = kdfType !== undefined && kdfIterations !== undefined;
+  const kdf = buildKdfConfig({
+    kdf: kdfType ?? 0,
+    kdfIterations: kdfIterations ?? 600000,
+    kdfMemory,
+    kdfParallelism,
+  });
+  const masterPasswordSalt = mpUnlock?.salt ?? mpUnlock?.Salt ?? null;
+  const encryptedUserKey =
+    rawSync.profile.key ||
+    mpUnlock?.masterKeyWrappedUserKey ||
+    mpUnlock?.MasterKeyWrappedUserKey ||
+    mpUnlock?.masterKeyEncryptedUserKey ||
+    mpUnlock?.MasterKeyEncryptedUserKey ||
+    token.Key ||
+    "";
+  const hasMasterPassword =
+    (syncDec?.hasMasterPassword ??
+      syncDec?.HasMasterPassword ??
+      tokDec?.hasMasterPassword ??
+      tokDec?.HasMasterPassword) !== false && Boolean(encryptedUserKey);
+  const v2UpgradeToken =
+    syncDec?.v2UpgradeToken ??
+    syncDec?.V2UpgradeToken ??
+    tokDec?.v2UpgradeToken ??
+    tokDec?.V2UpgradeToken ??
+    null;
+
+  return {
+    kdf,
+    hasExplicitKdf,
+    masterPasswordSalt,
+    encryptedUserKey,
+    hasMasterPassword,
+    v2UpgradeToken,
+  };
+}
+
 export interface UseVaultSessionOptions {
   autoLockMinutes: number;
   clipboardClearSeconds: number;
@@ -188,7 +276,9 @@ export function useVaultSession({
   const [syncing, setSyncing] = useState(false);
 
   const sessionRef = useRef<ActiveSession | null>(null);
-  const refreshInFlightRef = useRef<Promise<string> | null>(null);
+  const nextSessionIdRef = useRef(0);
+  const authEpochRef = useRef(0);
+  const refreshInFlightRef = useRef<{ sessionId: number; promise: Promise<string> } | null>(null);
   const clipTimerRef = useRef<number | null>(null);
   const lastCopiedSecretRef = useRef<string | null>(null);
   const copyGenRef = useRef(0);
@@ -245,6 +335,7 @@ export function useVaultSession({
     (reason?: string) => {
       const prev = sessionRef.current;
       const secretToClear = lastCopiedSecretRef.current ?? pendingClipClearRef.current;
+      authEpochRef.current += 1;
       sessionRef.current = null;
       refreshInFlightRef.current = null;
       copyGenRef.current += 1;
@@ -261,16 +352,20 @@ export function useVaultSession({
     [attemptClipboardClear, clearTimers, showToast],
   );
 
-  // Clean up timers, WASM crypto memory, and BFCache state on unmount or pagehide
+  // Clean up timers, WASM crypto memory, in-flight auths, and BFCache state on unmount or pagehide
   useEffect(() => {
     const onPageHide = () => {
+      authEpochRef.current += 1;
       if (sessionRef.current) {
         lockVault();
+      } else {
+        onLockRef.current?.();
       }
     };
     window.addEventListener("pagehide", onPageHide);
     return () => {
       window.removeEventListener("pagehide", onPageHide);
+      authEpochRef.current += 1;
       clearTimers();
       sessionRef.current?.crypto.destroy();
       sessionRef.current = null;
@@ -407,29 +502,37 @@ export function useVaultSession({
     async <T,>(fn: (token: string) => Promise<T>): Promise<T> => {
       const startingSession = sessionRef.current;
       if (!startingSession) throw new Error("Vault is locked");
+      const startingSessionId = startingSession.sessionId;
+      const attemptedToken = startingSession.accessToken;
       try {
-        return await fn(startingSession.accessToken);
+        return await fn(attemptedToken);
       } catch (err) {
         if (!(err instanceof api.ApiError) || err.status !== 401) {
           throw err;
         }
-        if (sessionRef.current !== startingSession) {
+        const current = sessionRef.current;
+        if (!current || current.sessionId !== startingSessionId) {
           throw new Error("Vault is locked");
         }
-        if (!startingSession.refreshToken) {
+        // Another concurrent request already rotated the access token for this same session
+        if (current.accessToken !== attemptedToken) {
+          return await fn(current.accessToken);
+        }
+        if (!current.refreshToken) {
           lockVault("Session expired — please sign in again");
           throw new Error("Session expired — please sign in again");
         }
-        if (!refreshInFlightRef.current) {
-          const refreshToken = startingSession.refreshToken;
-          refreshInFlightRef.current = api
+        if (!refreshInFlightRef.current || refreshInFlightRef.current.sessionId !== startingSessionId) {
+          const refreshToken = current.refreshToken;
+          let entry: { sessionId: number; promise: Promise<string> };
+          const promise = api
             .refreshAccessToken(refreshToken)
             .then((refreshed) => {
-              if (sessionRef.current !== startingSession) {
+              if (sessionRef.current?.sessionId !== startingSessionId) {
                 throw new Error("Vault is locked");
               }
               updateSession((prev) =>
-                prev === startingSession
+                prev && prev.sessionId === startingSessionId
                   ? {
                       ...prev,
                       accessToken: refreshed.access_token,
@@ -440,17 +543,21 @@ export function useVaultSession({
               return refreshed.access_token;
             })
             .catch((refreshErr) => {
-              if (sessionRef.current === startingSession) {
+              if (sessionRef.current?.sessionId === startingSessionId) {
                 lockVault("Session expired — please sign in again");
               }
               throw refreshErr;
             })
             .finally(() => {
-              refreshInFlightRef.current = null;
+              if (refreshInFlightRef.current === entry) {
+                refreshInFlightRef.current = null;
+              }
             });
+          entry = { sessionId: startingSessionId, promise };
+          refreshInFlightRef.current = entry;
         }
-        const freshToken = await refreshInFlightRef.current;
-        if (!sessionRef.current) {
+        const freshToken = await refreshInFlightRef.current.promise;
+        if (sessionRef.current?.sessionId !== startingSessionId) {
           throw new Error("Vault is locked");
         }
         return await fn(freshToken);
@@ -463,13 +570,17 @@ export function useVaultSession({
     async (silent = false) => {
       const active = sessionRef.current;
       if (!active) return;
+      const activeSessionId = active.sessionId;
       setSyncing(true);
       try {
         const rawSync = await runAuthed((tok) => api.syncVault(tok));
         const current = sessionRef.current;
-        if (!current) return;
+        if (!current || current.sessionId !== activeSessionId) return;
         const nextVault = await decryptSyncPayload(current.crypto, rawSync);
-        updateSession((prev) => (prev ? { ...prev, vault: nextVault } : null));
+        if (sessionRef.current?.sessionId !== activeSessionId) return;
+        updateSession((prev) =>
+          prev && prev.sessionId === activeSessionId ? { ...prev, vault: nextVault } : prev,
+        );
         if (!silent) showToast("Vault synced");
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Sync failed");
@@ -487,8 +598,31 @@ export function useVaultSession({
     await api.sendTwoFactorEmail({ email, masterPasswordHash });
   }, []);
 
+  const commitUnlockedSession = useCallback(
+    (epoch: number, token: TokenResponse, cryptoSession: VaultCryptoSession, vault: VaultState) => {
+      if (authEpochRef.current !== epoch) {
+        cryptoSession.destroy();
+        throw new Error("Sign-in cancelled.");
+      }
+      sessionRef.current?.crypto.destroy();
+      refreshInFlightRef.current = null;
+      const nextSession: ActiveSession = {
+        sessionId: ++nextSessionIdRef.current,
+        accessToken: token.access_token,
+        refreshToken: token.refresh_token,
+        crypto: cryptoSession,
+        vault,
+      };
+      sessionRef.current = nextSession;
+      setSession(nextSession);
+      onUnlockedRef.current?.(vault);
+    },
+    [],
+  );
+
   const authenticate = useCallback(
     async (params: AuthParams): Promise<TwoFactorChallenge | null> => {
+      const epoch = ++authEpochRef.current;
       const pre = await api.prelogin(params.email);
       const kdf = buildKdfConfig(pre);
       const passwordHash = await deriveMasterPasswordHash(params.password, params.email, kdf);
@@ -531,21 +665,25 @@ export function useVaultSession({
         saveRememberedTwoFactorToken(params.email, token.TwoFactorToken);
       }
       const rawSync = await api.syncVault(token.access_token);
-
-      const tokenKdf = buildKdfConfig({
-        kdf: token.Kdf ?? pre.kdf,
-        kdfIterations: token.KdfIterations ?? pre.kdfIterations,
-        kdfMemory: token.KdfMemory ?? pre.kdfMemory,
-        kdfParallelism: token.KdfParallelism ?? pre.kdfParallelism,
-      });
+      const {
+        kdf: tokenKdf,
+        masterPasswordSalt,
+        encryptedUserKey,
+        hasMasterPassword,
+        v2UpgradeToken,
+      } = resolveKdfAndSalt(token, rawSync, pre);
 
       const cryptoSession = await createVaultCryptoSession({
         userId: rawSync.profile.id,
         email: rawSync.profile.email || params.email,
+        masterPasswordSalt,
+        hasMasterPassword,
         password: params.password,
         kdf: tokenKdf,
-        encryptedUserKey: rawSync.profile.key || token.Key,
+        encryptedUserKey,
         encryptedPrivateKey: rawSync.profile.privateKey ?? token.PrivateKey ?? null,
+        accountKeys: rawSync.profile.accountKeys ?? token.AccountKeys ?? null,
+        v2UpgradeToken,
       });
 
       let vault: VaultState;
@@ -555,19 +693,10 @@ export function useVaultSession({
         cryptoSession.destroy();
         throw err;
       }
-      sessionRef.current?.crypto.destroy();
-      const nextSession: ActiveSession = {
-        accessToken: token.access_token,
-        refreshToken: token.refresh_token,
-        crypto: cryptoSession,
-        vault,
-      };
-      sessionRef.current = nextSession;
-      setSession(nextSession);
-      onUnlockedRef.current?.(vault);
+      commitUnlockedSession(epoch, token, cryptoSession, vault);
       return null;
     },
-    [],
+    [commitUnlockedSession],
   );
 
   const authenticateWithSso = useCallback(async (params: {
@@ -580,6 +709,7 @@ export function useVaultSession({
     twoFactorProvider?: number;
     rememberDevice?: boolean;
   }): Promise<TwoFactorChallenge | null> => {
+    const epoch = ++authEpochRef.current;
     const deviceId = api.getDeviceIdentifier(loadPersistentDeviceId());
     let effectiveTwoFactorToken = params.twoFactorToken;
     let effectiveTwoFactorProvider = params.twoFactorProvider;
@@ -616,19 +746,24 @@ export function useVaultSession({
     }
     const rawSync = await api.syncVault(token.access_token);
     const pre = await api.prelogin(params.email);
-    const tokenKdf = buildKdfConfig({
-      kdf: token.Kdf ?? pre.kdf,
-      kdfIterations: token.KdfIterations ?? pre.kdfIterations,
-      kdfMemory: token.KdfMemory ?? pre.kdfMemory,
-      kdfParallelism: token.KdfParallelism ?? pre.kdfParallelism,
-    });
+    const {
+      kdf: tokenKdf,
+      masterPasswordSalt,
+      encryptedUserKey,
+      hasMasterPassword,
+      v2UpgradeToken,
+    } = resolveKdfAndSalt(token, rawSync, pre);
     const cryptoSession = await createVaultCryptoSession({
       userId: rawSync.profile.id,
       email: rawSync.profile.email || params.email,
+      masterPasswordSalt,
+      hasMasterPassword,
       password: params.password,
       kdf: tokenKdf,
-      encryptedUserKey: rawSync.profile.key || token.Key,
+      encryptedUserKey,
       encryptedPrivateKey: rawSync.profile.privateKey ?? token.PrivateKey ?? null,
+      accountKeys: rawSync.profile.accountKeys ?? token.AccountKeys ?? null,
+      v2UpgradeToken,
     });
     let vault: VaultState;
     try {
@@ -637,33 +772,165 @@ export function useVaultSession({
       cryptoSession.destroy();
       throw err;
     }
-    sessionRef.current?.crypto.destroy();
-    const nextSession: ActiveSession = {
-      accessToken: token.access_token,
-      refreshToken: token.refresh_token,
-      crypto: cryptoSession,
-      vault,
-    };
-    sessionRef.current = nextSession;
-    setSession(nextSession);
-    onUnlockedRef.current?.(vault);
+    commitUnlockedSession(epoch, token, cryptoSession, vault);
     return null;
-  }, []);
+  }, [commitUnlockedSession]);
+
+  const authenticateWithPasskey = useCallback(async (): Promise<PasskeyAuthResult> => {
+    const epoch = ++authEpochRef.current;
+    const assertionOpts = await api.getWebAuthnLoginAssertionOptions();
+    const prfSalt = await getPasskeyPrfSalt();
+    const { deviceResponse, prfOutput } = await runPasskeyLoginAssertion(
+      assertionOpts.options,
+      prfSalt,
+    );
+
+    try {
+      const deviceId = api.getDeviceIdentifier(loadPersistentDeviceId());
+      const token = await api.loginWithPasskey({
+        token: assertionOpts.token,
+        deviceResponse,
+        deviceIdentifier: deviceId,
+      });
+      if (authEpochRef.current !== epoch) {
+        throw new Error("Sign-in cancelled.");
+      }
+      const rawSync = await api.syncVault(token.access_token);
+      let resolved = resolveKdfAndSalt(token, rawSync);
+      if (!resolved.hasExplicitKdf && rawSync.profile.email) {
+        try {
+          const pre = await api.prelogin(rawSync.profile.email);
+          resolved = resolveKdfAndSalt(token, rawSync, pre);
+        } catch {
+          // Fall back to resolved defaults if prelogin is unavailable
+        }
+      }
+
+      const prfOption =
+        token.UserDecryptionOptions?.WebAuthnPrfOption ??
+        token.UserDecryptionOptions?.webAuthnPrfOption ??
+        null;
+      const encPriv = prfOption?.EncryptedPrivateKey ?? prfOption?.encryptedPrivateKey;
+      const encUser = prfOption?.EncryptedUserKey ?? prfOption?.encryptedUserKey;
+
+      let prfFailureNotice: string | undefined;
+      if (prfOutput && encPriv && encUser) {
+        try {
+          const decryptedUserKeyB64 = await unwrapUserKeyWithPrf({
+            prfOutput,
+            encryptedPrivateKey: encPriv,
+            encryptedUserKey: encUser,
+          });
+          const cryptoSession = await createVaultCryptoSession({
+            userId: rawSync.profile.id,
+            email: rawSync.profile.email,
+            masterPasswordSalt: resolved.masterPasswordSalt,
+            hasMasterPassword: resolved.hasMasterPassword,
+            decryptedUserKeyB64,
+            kdf: resolved.kdf,
+            encryptedUserKey: resolved.encryptedUserKey,
+            encryptedPrivateKey: rawSync.profile.privateKey ?? token.PrivateKey ?? null,
+            accountKeys: rawSync.profile.accountKeys ?? token.AccountKeys ?? null,
+            v2UpgradeToken: resolved.v2UpgradeToken,
+          });
+          let vault: VaultState;
+          try {
+            vault = await decryptSyncPayload(cryptoSession, rawSync);
+          } catch (err) {
+            cryptoSession.destroy();
+            throw err;
+          }
+          commitUnlockedSession(epoch, token, cryptoSession, vault);
+          return { kind: "unlocked" };
+        } catch (err) {
+          if (authEpochRef.current !== epoch) throw err;
+          prfFailureNotice =
+            "Passkey verified, but vault encryption key could not be unwrapped — enter your master password to unlock.";
+        }
+      }
+
+      if (authEpochRef.current !== epoch) {
+        throw new Error("Sign-in cancelled.");
+      }
+      const ttlMs = Math.min(
+        (autoLockMinutes > 0 ? autoLockMinutes : 5) * 60_000,
+        5 * 60_000,
+        Math.max(30, token.expires_in || 300) * 1000,
+      );
+      return {
+        kind: "needsMasterPassword",
+        pending: {
+          email: rawSync.profile.email,
+          token,
+          rawSync,
+          expiresAt: Date.now() + ttlMs,
+          notice: prfFailureNotice,
+        },
+      };
+    } finally {
+      prfOutput?.fill(0);
+    }
+  }, [autoLockMinutes, commitUnlockedSession]);
+
+  const completePasskeyUnlock = useCallback(
+    async (pending: PasskeyPendingUnlock, password: string): Promise<void> => {
+      if (Date.now() >= pending.expiresAt) {
+        throw new Error("Passkey session expired — please sign in again.");
+      }
+      const epoch = ++authEpochRef.current;
+      const { token, rawSync } = pending;
+      let resolved = resolveKdfAndSalt(token, rawSync);
+      if (!resolved.hasExplicitKdf && rawSync.profile.email) {
+        try {
+          const pre = await api.prelogin(rawSync.profile.email);
+          resolved = resolveKdfAndSalt(token, rawSync, pre);
+        } catch {
+          // Use resolved defaults
+        }
+      }
+      const cryptoSession = await createVaultCryptoSession({
+        userId: rawSync.profile.id,
+        email: rawSync.profile.email,
+        masterPasswordSalt: resolved.masterPasswordSalt,
+        hasMasterPassword: resolved.hasMasterPassword,
+        password,
+        kdf: resolved.kdf,
+        encryptedUserKey: resolved.encryptedUserKey,
+        encryptedPrivateKey: rawSync.profile.privateKey ?? token.PrivateKey ?? null,
+        accountKeys: rawSync.profile.accountKeys ?? token.AccountKeys ?? null,
+        v2UpgradeToken: resolved.v2UpgradeToken,
+      });
+      let vault: VaultState;
+      try {
+        vault = await decryptSyncPayload(cryptoSession, rawSync);
+      } catch (err) {
+        cryptoSession.destroy();
+        throw err;
+      }
+      commitUnlockedSession(epoch, token, cryptoSession, vault);
+    },
+    [commitUnlockedSession],
+  );
 
   const saveCipher = useCallback(
     async (view: CipherView, isNew: boolean): Promise<string | undefined> => {
       const active = sessionRef.current;
       if (!active) return undefined;
-      const { cipher: encrypted, encryptedFor } = await active.crypto.encryptCipher(view);
+      const { cipher: encrypted, encryptedFor, encryptedByKeyId } =
+        await active.crypto.encryptCipher(view);
       if (isNew) {
-        const created = await runAuthed((tok) => api.createCipher(tok, encrypted, encryptedFor));
+        const created = await runAuthed((tok) =>
+          api.createCipher(tok, encrypted, encryptedFor, "", encryptedByKeyId),
+        );
         await refreshVault(true);
         showToast(`Created "${view.name}"`);
         return typeof created?.id === "string" ? created.id : undefined;
       }
       if (view.id) {
         const originalRaw = active.vault.rawCiphersById.get(view.id);
-        await runAuthed((tok) => api.updateCipher(tok, view.id!, encrypted, encryptedFor, originalRaw));
+        await runAuthed((tok) =>
+          api.updateCipher(tok, view.id!, encrypted, encryptedFor, originalRaw, "", encryptedByKeyId),
+        );
         await refreshVault(true);
         showToast(`Saved "${view.name}"`);
         return view.id;
@@ -954,11 +1221,159 @@ export function useVaultSession({
     [runAuthed, refreshVault, showToast],
   );
 
+  const listPasskeys = useCallback(async (): Promise<WebAuthnCredentialItem[]> => {
+    return runAuthed((tok) => api.listWebAuthnCredentials(tok));
+  }, [runAuthed]);
+
+  const enrollPasskey = useCallback(
+    async (params: {
+      name: string;
+      masterPassword: string;
+      enablePrf: boolean;
+      onStatus?: (msg: string) => void;
+    }): Promise<WebAuthnCredentialItem> => {
+      const active = sessionRef.current;
+      if (!active) throw new Error("Vault is locked");
+      const activeSessionId = active.sessionId;
+      const trimmedName = params.name.trim();
+      if (!trimmedName || trimmedName.length > 50) {
+        throw new Error("Passkey name must be 1 to 50 characters.");
+      }
+      if (!active.crypto.hasMasterPassword) {
+        throw new Error("This account does not have a master password configured.");
+      }
+      if (!active.crypto.verifyMasterPassword(params.masterPassword)) {
+        throw new Error("Incorrect master password.");
+      }
+      params.onStatus?.("Verifying master password…");
+      const mpHash = await active.crypto.deriveMasterPasswordHash(params.masterPassword);
+      if (sessionRef.current?.sessionId !== activeSessionId) throw new Error("Vault is locked");
+      const opts = await runAuthed((tok) => api.getWebAuthnAttestationOptions(tok, mpHash));
+      const prfSalt = await getPasskeyPrfSalt();
+      const reg = await runPasskeyRegistration(
+        opts.options,
+        prfSalt,
+        params.enablePrf,
+        params.onStatus,
+      );
+      let prfKeySet:
+        | { encryptedUserKey: string; encryptedPublicKey: string; encryptedPrivateKey: string }
+        | undefined;
+      try {
+        if (params.enablePrf && reg.supportsPrf && reg.prfOutput) {
+          params.onStatus?.("Wrapping vault encryption key with passkey PRF…");
+          const current = sessionRef.current;
+          if (!current || current.sessionId !== activeSessionId) throw new Error("Vault is locked");
+          prfKeySet = await current.crypto.createPasskeyPrfKeySet(reg.prfOutput);
+        }
+      } finally {
+        reg.prfOutput?.fill(0);
+      }
+
+      if (sessionRef.current?.sessionId !== activeSessionId) throw new Error("Vault is locked");
+      params.onStatus?.("Saving passkey to Vaultwarden…");
+      const saved = await runAuthed((tok) =>
+        api.createWebAuthnCredential(tok, {
+          name: trimmedName,
+          token: opts.token,
+          deviceResponse: reg.deviceResponse,
+          supportsPrf: reg.supportsPrf,
+          ...(prfKeySet
+            ? {
+                encryptedUserKey: prfKeySet.encryptedUserKey,
+                encryptedPublicKey: prfKeySet.encryptedPublicKey,
+                encryptedPrivateKey: prfKeySet.encryptedPrivateKey,
+              }
+            : {}),
+        }),
+      );
+      showToast(
+        prfKeySet
+          ? `Passkey "${saved.name}" added with vault unlock`
+          : reg.prfFollowUpSkipped
+            ? `Passkey "${saved.name}" saved — click Enable Unlock to finish vault encryption`
+            : `Passkey "${saved.name}" added (login only)`,
+      );
+      return saved;
+    },
+    [runAuthed, showToast],
+  );
+
+  const enablePasskeyPrf = useCallback(
+    async (params: {
+      masterPassword: string;
+      onStatus?: (msg: string) => void;
+    }): Promise<void> => {
+      const active = sessionRef.current;
+      if (!active) throw new Error("Vault is locked");
+      const activeSessionId = active.sessionId;
+      if (!active.crypto.hasMasterPassword) {
+        throw new Error("This account does not have a master password configured.");
+      }
+      if (!active.crypto.verifyMasterPassword(params.masterPassword)) {
+        throw new Error("Incorrect master password.");
+      }
+      params.onStatus?.("Requesting passkey verification challenge…");
+      const mpHash = await active.crypto.deriveMasterPasswordHash(params.masterPassword);
+      if (sessionRef.current?.sessionId !== activeSessionId) throw new Error("Vault is locked");
+      const opts = await runAuthed((tok) => api.getWebAuthnUpdateAssertionOptions(tok, mpHash));
+      const prfSalt = await getPasskeyPrfSalt();
+      params.onStatus?.("Touch your passkey / security key to enable vault encryption…");
+      const { deviceResponse, prfOutput } = await runPasskeyLoginAssertion(opts.options, prfSalt);
+      try {
+        if (!prfOutput) {
+          throw new Error(
+            "This passkey or browser did not return a WebAuthn PRF secret. Vault encryption could not be enabled.",
+          );
+        }
+        const current = sessionRef.current;
+        if (!current || current.sessionId !== activeSessionId) throw new Error("Vault is locked");
+        params.onStatus?.("Wrapping vault encryption key with passkey PRF…");
+        const keySet = await current.crypto.createPasskeyPrfKeySet(prfOutput);
+        if (sessionRef.current?.sessionId !== activeSessionId) throw new Error("Vault is locked");
+        await runAuthed((tok) =>
+          api.enableWebAuthnCredentialEncryption(tok, {
+            token: opts.token,
+            deviceResponse,
+            ...keySet,
+          }),
+        );
+        showToast("Enabled passkey vault unlock (PRF)");
+      } finally {
+        prfOutput?.fill(0);
+      }
+    },
+    [runAuthed, showToast],
+  );
+
+  const deletePasskey = useCallback(
+    async (params: { credentialId: string; masterPassword: string }): Promise<void> => {
+      const active = sessionRef.current;
+      if (!active) throw new Error("Vault is locked");
+      const activeSessionId = active.sessionId;
+      if (!active.crypto.hasMasterPassword) {
+        throw new Error("This account does not have a master password configured.");
+      }
+      if (!active.crypto.verifyMasterPassword(params.masterPassword)) {
+        throw new Error("Incorrect master password.");
+      }
+      const mpHash = await active.crypto.deriveMasterPasswordHash(params.masterPassword);
+      if (sessionRef.current?.sessionId !== activeSessionId) throw new Error("Vault is locked");
+      await runAuthed((tok) =>
+        api.deleteWebAuthnCredential(tok, params.credentialId, mpHash),
+      );
+      showToast("Passkey removed");
+    },
+    [runAuthed, showToast],
+  );
+
   return {
     session,
     syncing,
     authenticate,
     authenticateWithSso,
+    authenticateWithPasskey,
+    completePasskeyUnlock,
     requestEmail2fa,
     refreshVault,
     lockVault,
@@ -978,5 +1393,9 @@ export function useVaultSession({
     uploadAttachments,
     downloadAttachment,
     deleteAttachments,
+    listPasskeys,
+    enrollPasskey,
+    enablePasskeyPrf,
+    deletePasskey,
   };
 }

@@ -239,6 +239,20 @@ export async function loadInstanceConfig(
   return cfg;
 }
 
+/**
+ * Probes Vaultwarden's zero-cost /identity/sso/prevalidate endpoint to detect
+ * whether SSO_ENABLED=true on the backend (so we don't clutter the login screen
+ * with an SSO button when SSO is disabled).
+ */
+export async function detectServerSsoEnabled(url = "/identity/sso/prevalidate"): Promise<boolean> {
+  try {
+    const res = await fetchWithTimeout(url, { method: "GET", cache: "no-store" }, 1200);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export function applyDocumentPrefs(prefs: LightwardenPrefs, effectiveTheme: "dark" | "light"): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import type { PasskeyAuthResult, PasskeyPendingUnlock } from "../hooks/useVaultSession";
 import { isWebAuthnSupported, runWebAuthnAssertion } from "../lib/webauthn";
 import type { TwoFactorChallenge } from "../lib/types";
 import { FeatherVaultLogo } from "./FeatherVaultLogo";
@@ -10,6 +11,10 @@ interface LoginViewProps {
   onStartSso?: (email: string) => void;
   onCancelSso?: () => void;
   onAuthenticateSso?: (params: { email: string; password: string; code: string; codeVerifier: string; redirectUri: string; twoFactorToken?: string; twoFactorProvider?: number; rememberDevice?: boolean }) => Promise<TwoFactorChallenge | null>;
+  passkeyPending?: PasskeyPendingUnlock | null;
+  onPasskeyLogin?: () => Promise<PasskeyAuthResult>;
+  onCompletePasskeyUnlock?: (pending: PasskeyPendingUnlock, password: string) => Promise<void>;
+  onCancelPasskey?: () => void;
   instanceName: string;
   welcomeImage: string;
   initialEmail?: string;
@@ -42,6 +47,10 @@ export function LoginView({
   onStartSso,
   onCancelSso,
   onAuthenticateSso,
+  passkeyPending,
+  onPasskeyLogin,
+  onCompletePasskeyUnlock,
+  onCancelPasskey,
   initialEmail = "",
   theme,
   onToggleTheme,
@@ -56,16 +65,24 @@ export function LoginView({
   const [twoFactorToken, setTwoFactorToken] = useState("");
   const [rememberDevice, setRememberDevice] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [emailSent, setEmailSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [welcomeFailed, setWelcomeFailed] = useState(false);
   const [welcomeLoaded, setWelcomeLoaded] = useState(false);
   const welcomeImgRef = useRef<HTMLImageElement>(null);
   const autoTriggeredWebAuthnRef = useRef<TwoFactorChallenge | null>(null);
+  const inFlightRef = useRef(false);
 
   useEffect(() => {
-    if (initialEmail && (!email || ssoPending)) setEmail(initialEmail);
-  }, [initialEmail, ssoPending]);
+    if (passkeyPending?.email) {
+      setEmail(passkeyPending.email);
+      setPassword("");
+      setError(passkeyPending.notice ?? null);
+    } else if (initialEmail && (!email || ssoPending)) {
+      setEmail(initialEmail);
+    }
+  }, [initialEmail, ssoPending, passkeyPending]);
 
   useEffect(() => {
     setWelcomeFailed(false);
@@ -91,6 +108,8 @@ export function LoginView({
     window.location.hostname !== "127.0.0.1";
 
   const triggerWebAuthn = async (activeChallenge: TwoFactorChallenge) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setError(null);
     setBusy(true);
     try {
@@ -121,6 +140,7 @@ export function LoginView({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Hardware security key verification failed.");
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   };
@@ -138,6 +158,8 @@ export function LoginView({
   }, [challenge, selectedProvider]);
 
   const handleSendEmailCode = async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setError(null);
     setBusy(true);
     try {
@@ -146,13 +168,49 @@ export function LoginView({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to send verification email.");
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
+    }
+  };
+
+  const handlePasskeySignIn = async () => {
+    if (!onPasskeyLogin || inFlightRef.current) return;
+    inFlightRef.current = true;
+    setError(null);
+    setBusy(true);
+    setPasskeyBusy(true);
+    try {
+      await onPasskeyLogin();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Passkey sign-in failed.");
+    } finally {
+      inFlightRef.current = false;
+      setBusy(false);
+      setPasskeyBusy(false);
     }
   };
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
+    if (inFlightRef.current) return;
     setError(null);
+    if (passkeyPending && onCompletePasskeyUnlock) {
+      if (!password) {
+        setError("Enter your master password to decrypt your vault.");
+        return;
+      }
+      inFlightRef.current = true;
+      setBusy(true);
+      try {
+        await onCompletePasskeyUnlock(passkeyPending, password);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Incorrect master password.");
+      } finally {
+        inFlightRef.current = false;
+        setBusy(false);
+      }
+      return;
+    }
     if (ssoOnly && !ssoPending && !challenge && onStartSso) {
       if (!email.trim()) {
         setError("Enter your email address to continue with SSO.");
@@ -181,6 +239,7 @@ export function LoginView({
       return;
     }
 
+    inFlightRef.current = true;
     setBusy(true);
     try {
       const authParams = {
@@ -214,6 +273,7 @@ export function LoginView({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Authentication failed.");
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   };
@@ -232,7 +292,13 @@ export function LoginView({
               <p className="auth-subtitle">
                 {challenge
                   ? "Verify your second factor to unlock"
-                  : ssoPending ? "SSO complete — enter your master password to unlock" : ssoOnly ? "Sign in with SSO" : "Sign in to unlock your vault"}
+                  : passkeyPending
+                    ? "Passkey verified — enter your master password to decrypt your vault"
+                    : ssoPending
+                      ? "SSO complete — enter your master password to unlock"
+                      : ssoOnly
+                        ? "Sign in with SSO"
+                        : "Sign in to unlock your vault"}
               </p>
             </div>
           </div>
@@ -263,11 +329,11 @@ export function LoginView({
                     placeholder="you@example.com"
                     value={email}
                     onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
-                    disabled={busy || Boolean(ssoPending)}
+                    disabled={busy || Boolean(ssoPending) || Boolean(passkeyPending)}
                   />
                 </div>
 
-                {(!ssoOnly || ssoPending) && <div className="field">
+                {(!ssoOnly || ssoPending || passkeyPending) && <div className="field">
                   <label htmlFor="lw-password">Master password</label>
                   <div className="input-with-btn">
                     <input
@@ -275,7 +341,7 @@ export function LoginView({
                       className="input"
                       type={showPw ? "text" : ("password" as "text")}
                       autoComplete="current-password"
-                      autoFocus={Boolean(initialEmail)}
+                      autoFocus={Boolean(initialEmail) || Boolean(passkeyPending)}
                       placeholder="••••••••••••••••"
                       value={password}
                       onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
@@ -380,13 +446,15 @@ export function LoginView({
               </>
             )}
 
-            {(!ssoOnly || ssoPending || challenge) && (
+            {(!ssoOnly || ssoPending || passkeyPending || challenge) && (
               <button type="submit" className="btn btn-primary btn-full" disabled={busy}>
                 {isWebAuthnSelected ? <IconKey size={15} /> : <IconLock size={15} />}
                 {busy
-                  ? isWebAuthnSelected
-                    ? "Touch your security key…"
-                    : "Deriving keys & unlocking…"
+                  ? passkeyBusy
+                    ? "Waiting for passkey…"
+                    : isWebAuthnSelected
+                      ? "Touch your security key…"
+                      : "Deriving keys & unlocking…"
                   : isWebAuthnSelected
                     ? "Use Security Key"
                     : challenge
@@ -395,17 +463,90 @@ export function LoginView({
               </button>
             )}
 
-            {!challenge && !ssoPending && onStartSso && (
+            {(() => {
+              const showPasskeyBtn = Boolean(
+                !challenge && !ssoPending && !passkeyPending && !ssoOnly && onPasskeyLogin,
+              );
+              const showSsoBtn = Boolean(!challenge && !ssoPending && !passkeyPending && onStartSso);
+              if (ssoOnly && showSsoBtn) {
+                return (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-full"
+                    disabled={busy}
+                    onClick={() => {
+                      if (!email.trim()) {
+                        setError("Enter your email address to continue with SSO.");
+                        return;
+                      }
+                      onStartSso?.(email.trim());
+                    }}
+                  >
+                    Continue with SSO
+                  </button>
+                );
+              }
+              if (!showPasskeyBtn && !showSsoBtn) return null;
+              return (
+                <>
+                  <div className="auth-divider" aria-hidden="true">
+                    <span>or</span>
+                  </div>
+                  <div className={`auth-alt-row ${showPasskeyBtn && showSsoBtn ? "two-col" : ""}`}>
+                    {showPasskeyBtn && (
+                      <button
+                        type="button"
+                        className="btn btn-full"
+                        disabled={busy || !isWebAuthnSupported()}
+                        title={
+                          isWebAuthnSupported()
+                            ? "Sign in with a FIDO2 passkey or hardware security key"
+                            : "Passkey sign-in requires HTTPS (or localhost)"
+                        }
+                        onClick={handlePasskeySignIn}
+                      >
+                        <IconKey size={15} />
+                        {passkeyBusy
+                          ? "Touch passkey…"
+                          : showSsoBtn
+                            ? "Passkey"
+                            : "Sign in with Passkey"}
+                      </button>
+                    )}
+                    {showSsoBtn && (
+                      <button
+                        type="button"
+                        className="btn btn-full"
+                        disabled={busy}
+                        onClick={() => {
+                          if (!email.trim()) {
+                            setError("Enter your email address to continue with SSO.");
+                            return;
+                          }
+                          onStartSso?.(email.trim());
+                        }}
+                      >
+                        {showPasskeyBtn ? "SSO" : "Continue with SSO"}
+                      </button>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+
+            {passkeyPending && onCancelPasskey && !challenge && (
               <button
                 type="button"
-                className={ssoOnly ? "btn btn-primary btn-full" : "btn btn-full"}
+                className="btn btn-ghost btn-full"
                 disabled={busy}
                 onClick={() => {
-                  if (!email.trim()) { setError("Enter your email address to continue with SSO."); return; }
-                  onStartSso(email.trim());
+                  setEmail(initialEmail);
+                  setPassword("");
+                  setError(null);
+                  onCancelPasskey();
                 }}
               >
-                Continue with SSO
+                Cancel
               </button>
             )}
 

@@ -1,6 +1,6 @@
 {
   "name": "lightwarden",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -19,11 +19,11 @@
     "demo": "node test/mock-vaultwarden.mjs"
   },
   "dependencies": {
-    "@bitwarden/sdk-internal": "0.2.0-main.1293",
-    "preact": "^11.2.0"
+    "@bitwarden/sdk-internal": "0.2.0-main.1390",
+    "preact": "^11.3.0"
   },
   "devDependencies": {
-    "typescript": "^7.0.2",
-    "vite": "^8.4.1"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
   }
 }

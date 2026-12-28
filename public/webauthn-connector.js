@@ -49,6 +49,24 @@
     };
   }
 
+  const isMobileOnly = Boolean(document.body && document.body.dataset.mobileOnly === "true");
+
+  function canPostToParent(parentInfo) {
+    if (!parentInfo || window.parent === window) return false;
+    if (parentInfo.isFile) {
+      const ref = String(document.referrer || "");
+      if (/^https?:\/\//i.test(ref)) return false;
+      const ancestors = window.location.ancestorOrigins;
+      if (ancestors && ancestors.length > 0) {
+        for (let i = 0; i < ancestors.length; i++) {
+          const origin = String(ancestors[i] || "");
+          if (origin !== "file://" && origin !== "null") return false;
+        }
+      }
+    }
+    return true;
+  }
+
   function sendError(err) {
     const message = err instanceof Error ? err.message : String(err);
     showError(message);
@@ -56,7 +74,7 @@
       const target = `${config.deeplink}?error=${encodeURIComponent(message)}`;
       document.location.replace(target);
       setButtonReturn(target);
-    } else if (config && config.parentInfo) {
+    } else if (config && canPostToParent(config.parentInfo)) {
       window.parent.postMessage(`error|${message}`, config.parentInfo.targetOrigin);
       setButtonReady();
     }
@@ -70,7 +88,7 @@
       const target = `${config.deeplink}?data=${encodeURIComponent(serialized)}`;
       document.location.replace(target);
       setButtonReturn(target);
-    } else if (config && config.parentInfo) {
+    } else if (config && canPostToParent(config.parentInfo)) {
       sentSuccess = true;
       window.parent.postMessage(`success|${serialized}`, config.parentInfo.targetOrigin);
     }
@@ -101,13 +119,14 @@
   function startFlow() {
     sentSuccess = false;
     stopped = false;
-    if (!("credentials" in navigator) || typeof navigator.credentials.get !== "function") {
-      sendError("WebAuthn is not supported in this browser.");
-      return;
-    }
     if (!config) {
       try {
-        config = lib.parseConnectorParams(window.location.search, window.location.hostname);
+        config = lib.parseConnectorParams(
+          window.location.search,
+          window.location.hostname,
+          window.location.origin,
+          isMobileOnly,
+        );
       } catch (err) {
         showError(err instanceof Error ? err.message : String(err));
         if (btnEl) btnEl.disabled = true;
@@ -118,9 +137,21 @@
       }
     }
 
+    if (!config.isMobile && !canPostToParent(config.parentInfo)) {
+      showError("Invalid parent framing context.");
+      if (btnEl) btnEl.disabled = true;
+      return;
+    }
+
     if (headerEl && config.headerText) {
       headerEl.textContent = config.headerText;
     }
+
+    if (!("credentials" in navigator) || typeof navigator.credentials.get !== "function") {
+      sendError("WebAuthn is not supported in this browser.");
+      return;
+    }
+
     setButtonReady();
 
     try {
@@ -158,7 +189,7 @@
       false,
     );
 
-    if (config && !config.isMobile && config.parentInfo) {
+    if (config && !config.isMobile && canPostToParent(config.parentInfo)) {
       window.parent.postMessage("info|ready", config.parentInfo.targetOrigin);
     }
   }

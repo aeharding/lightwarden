@@ -68,9 +68,11 @@ const mk = bw.PureCrypto.derive_kdf_material(enc.encode(password), enc.encode(em
 const authHash = crypto.pbkdf2Sync(Buffer.from(mk), password, 1, 32, "sha256").toString("base64");
 const userKey = bw.PureCrypto.make_user_key_aes256_cbc_hmac();
 const encUserKey = bw.PureCrypto.encrypt_user_key_with_master_password(userKey, password, email, kdf);
-const rsaPriv = bw.PureCrypto.rsa_generate_keypair();
-const rsaPub = bw.PureCrypto.rsa_extract_public_key(rsaPriv);
-const encPrivKey = bw.PureCrypto.wrap_decapsulation_key(rsaPriv, userKey);
+const rsaPriv = bw.PureCrypto.make_public_key_encryption_private_key(
+  bw.PublicKeyEncryptionAlgorithm.RsaOaepSha1,
+);
+const rsaPub = bw.PureCrypto.derive_public_key_encryption_public_key(rsaPriv);
+const encPrivKey = bw.PureCrypto.wrap_public_key_encryption_private_key(rsaPriv, userKey);
 
 const regRes = await fetch(`${BASE}/identity/accounts/register/send-verification-email`, {
   method: "POST",
@@ -213,7 +215,7 @@ await api.bulkSoftDeleteCiphers(accessToken, [loaded.id], BASE);
 await api.bulkRestoreCiphers(accessToken, [loaded.id], BASE);
 
 // Test full encrypted Attachment v2 upload -> sync -> download -> decrypt -> delete on REAL Vaultwarden!
-const attPlainText = "Real Vaultwarden 1.37.5 encrypted attachment round-trip! 🪶";
+const attPlainText = "Real Vaultwarden 1.38.0 encrypted attachment round-trip! 🪶";
 const attPlainBytes = new TextEncoder().encode(attPlainText);
 const userKeyB64 = await client.crypto().get_user_encryption_key();
 const userKeyBytes = Buffer.from(String(userKeyB64), "base64");
@@ -256,6 +258,369 @@ assert.equal(new TextDecoder().decode(decryptedBytes), attPlainText);
 await api.deleteAttachment(accessToken, loaded.id, attView.id, BASE);
 const syncAfterAttDel = await api.syncVault(accessToken, BASE);
 assert.equal((syncAfterAttDel.ciphers[0].attachments || []).length, 0);
+
+// Test Vaultwarden 1.38+ Passkey Login + WebAuthn PRF end-to-end with a real ES256 software authenticator!
+const webauthnOrigin = process.env.E2E_WEBAUTHN_ORIGIN || "";
+if (webauthnOrigin) {
+  const rpId = new URL(webauthnOrigin).hostname;
+  const rpIdHash = crypto.createHash("sha256").update(rpId).digest();
+
+  const b64uToBuf = (s) => Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  const bufToB64u = (b) => Buffer.from(b).toString("base64url");
+
+  // Minimal deterministic CBOR encoder for COSE ES256 public key + attestationObject (fmt: "none")
+  const cborBytes = (buf) => {
+    const b = Buffer.from(buf);
+    if (b.length < 24) return Buffer.concat([Buffer.from([0x40 | b.length]), b]);
+    if (b.length < 256) return Buffer.concat([Buffer.from([0x58, b.length]), b]);
+    const hdr = Buffer.alloc(3);
+    hdr[0] = 0x59;
+    hdr.writeUInt16BE(b.length, 1);
+    return Buffer.concat([hdr, b]);
+  };
+  const cborText = (str) => {
+    const b = Buffer.from(str, "utf8");
+    if (b.length < 24) return Buffer.concat([Buffer.from([0x60 | b.length]), b]);
+    return Buffer.concat([Buffer.from([0x78, b.length]), b]);
+  };
+  const cborInt = (n) => {
+    if (n >= 0 && n < 24) return Buffer.from([n]);
+    if (n < 0 && n >= -24) return Buffer.from([0x20 | (-1 - n)]);
+    throw new Error(`Unsupported CBOR int: ${n}`);
+  };
+  const cborMap = (entries) => {
+    const hdr = Buffer.from([0xa0 | entries.length]);
+    return Buffer.concat([hdr, ...entries.flat()]);
+  };
+
+  // 1. Confirm empty passkey list
+  const initialPasskeys = await api.listWebAuthnCredentials(accessToken, BASE);
+  assert.equal(initialPasskeys.length, 0);
+
+  // 2. Request attestation options (requires masterPasswordHash)
+  const attOpts = await api.getWebAuthnAttestationOptions(accessToken, authHash, BASE);
+  assert.ok(attOpts.token && attOpts.options.challenge);
+
+  // Generate ES256 (P-256) keypair + credentialId + simulated hardware PRF secret
+  const { publicKey: ecPub, privateKey: ecPriv } = crypto.generateKeyPairSync("ec", {
+    namedCurve: "P-256",
+  });
+  const jwk = ecPub.export({ format: "jwk" });
+  const xBytes = b64uToBuf(jwk.x);
+  const yBytes = b64uToBuf(jwk.y);
+  const credId = crypto.randomBytes(32);
+  const userHandle = b64uToBuf(attOpts.options.user.id);
+
+  // COSE_Key map: { 1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y }
+  const coseKey = cborMap([
+    [cborInt(1), cborInt(2)],
+    [cborInt(3), cborInt(-7)],
+    [cborInt(-1), cborInt(1)],
+    [cborInt(-2), cborBytes(xBytes)],
+    [cborInt(-3), cborBytes(yBytes)],
+  ]);
+  const aaguid = Buffer.alloc(16, 0);
+  const credIdLen = Buffer.alloc(2);
+  credIdLen.writeUInt16BE(credId.length, 0);
+  // flags: UP (0x01) | UV (0x04) | AT (0x40) = 0x45
+  const attAuthData = Buffer.concat([
+    rpIdHash,
+    Buffer.from([0x45]),
+    Buffer.from([0, 0, 0, 1]),
+    aaguid,
+    credIdLen,
+    credId,
+    coseKey,
+  ]);
+  const attestationObject = cborMap([
+    [cborText("fmt"), cborText("none")],
+    [cborText("attStmt"), cborMap([])],
+    [cborText("authData"), cborBytes(attAuthData)],
+  ]);
+  const createClientData = Buffer.from(
+    JSON.stringify({
+      type: "webauthn.create",
+      challenge: attOpts.options.challenge,
+      origin: webauthnOrigin,
+      crossOrigin: false,
+    }),
+  );
+
+  // Derive Bitwarden-canonical PRF keyset using the authenticator's simulated 32B PRF output
+  const fakeHwPrf = crypto.randomBytes(32);
+  const prfEnc = crypto
+    .createHmac("sha256", fakeHwPrf)
+    .update(Buffer.concat([Buffer.from("enc"), Buffer.from([1])]))
+    .digest();
+  const prfMac = crypto
+    .createHmac("sha256", fakeHwPrf)
+    .update(Buffer.concat([Buffer.from("mac"), Buffer.from([1])]))
+    .digest();
+  const prfSymKey = Buffer.concat([prfEnc, prfMac]);
+
+  const prfPriv = bw.PureCrypto.make_public_key_encryption_private_key(
+    bw.PublicKeyEncryptionAlgorithm.RsaOaepSha1,
+  );
+  const prfPub = bw.PureCrypto.derive_public_key_encryption_public_key(prfPriv);
+  const encryptedPrivateKey = bw.PureCrypto.wrap_public_key_encryption_private_key(prfPriv, prfSymKey);
+  const encryptedPublicKey = bw.PureCrypto.wrap_public_key_encryption_public_key(prfPub, userKeyBytes);
+  const encryptedUserKey = String(
+    bw.PureCrypto.encapsulate_key_unsigned(
+      String(userKeyB64),
+      Buffer.from(prfPub).toString("base64"),
+      bw.UnsignedSharedKeyNamespace.PasskeyPrf,
+    ),
+  );
+
+  // 3. Register passkey + PRF keyset on REAL Vaultwarden 1.38.0
+  const savedPasskey = await api.createWebAuthnCredential(
+    accessToken,
+    {
+      name: "E2E YubiKey C NFC",
+      token: attOpts.token,
+      deviceResponse: {
+        id: bufToB64u(credId),
+        rawId: bufToB64u(credId),
+        type: "public-key",
+        response: {
+          attestationObject: bufToB64u(attestationObject),
+          clientDataJSON: bufToB64u(createClientData),
+        },
+      },
+      supportsPrf: true,
+      encryptedUserKey,
+      encryptedPublicKey,
+      encryptedPrivateKey,
+    },
+    BASE,
+  );
+  assert.equal(savedPasskey.name, "E2E YubiKey C NFC");
+  assert.equal(savedPasskey.prfStatus, 0); // Enabled
+
+  const listed = await api.listWebAuthnCredentials(accessToken, BASE);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, savedPasskey.id);
+
+  // 4. Passwordless Passkey Login (zero email, zero master password) -> PRF vault decrypt!
+  const assertOpts = await api.getWebAuthnLoginAssertionOptions(BASE);
+  assert.ok(assertOpts.token && assertOpts.options.challenge);
+  const getClientData = Buffer.from(
+    JSON.stringify({
+      type: "webauthn.get",
+      challenge: assertOpts.options.challenge,
+      origin: webauthnOrigin,
+      crossOrigin: false,
+    }),
+  );
+  // flags: UP (0x01) | UV (0x04) = 0x05, counter = 2 (> 1)
+  const getAuthData = Buffer.concat([rpIdHash, Buffer.from([0x05]), Buffer.from([0, 0, 0, 2])]);
+  const clientDataHash = crypto.createHash("sha256").update(getClientData).digest();
+  const signature = crypto.sign("sha256", Buffer.concat([getAuthData, clientDataHash]), ecPriv);
+
+  const passkeyDeviceResponse = {
+    id: bufToB64u(credId),
+    rawId: bufToB64u(credId),
+    type: "public-key",
+    response: {
+      authenticatorData: bufToB64u(getAuthData),
+      clientDataJSON: bufToB64u(getClientData),
+      signature: bufToB64u(signature),
+      userHandle: bufToB64u(userHandle),
+    },
+    extensions: {},
+  };
+  const pkToken = await api.loginWithPasskey({
+    token: assertOpts.token,
+    deviceResponse: passkeyDeviceResponse,
+    baseUrl: BASE,
+  });
+  assert.ok(pkToken.access_token);
+  const prfOpt = pkToken.UserDecryptionOptions?.WebAuthnPrfOption;
+  assert.ok(prfOpt?.EncryptedPrivateKey && prfOpt?.EncryptedUserKey);
+
+  // Unwrap UserKey using PRF key (no master password!) and decrypt vault item via Bitwarden SDK!
+  const unwrappedPrfPriv = bw.PureCrypto.unwrap_public_key_encryption_private_key(
+    prfOpt.EncryptedPrivateKey,
+    prfSymKey,
+  );
+  const recoveredUserKeyB64 = String(
+    bw.PureCrypto.decapsulate_key_unsigned(
+      prfOpt.EncryptedUserKey,
+      unwrappedPrfPriv,
+      bw.UnsignedSharedKeyNamespace.PasskeyPrf,
+    ),
+  );
+  assert.equal(recoveredUserKeyB64, String(userKeyB64));
+
+  const pkSync = await api.syncVault(pkToken.access_token, BASE);
+  const pkManaged = new bw.ManagedSettingsClient();
+  const pkClient = new bw.PasswordManagerClient(null, null, pkManaged);
+  await pkClient.crypto().initialize_user_crypto({
+    userId: pkSync.profile.id,
+    kdfParams: kdf,
+    email: pkSync.profile.email,
+    accountCryptographicState: { V1: { private_key: pkSync.profile.privateKey } },
+    method: { decryptedKey: { decrypted_user_key: recoveredUserKeyB64 } },
+  });
+  const pkDec = await pkClient
+    .vault()
+    .ciphers()
+    .decrypt_list_full_with_failures(pkSync.ciphers.map(api.normalizeRawCipherForSdk));
+  assert.equal(pkDec.failures.length, 0);
+  assert.equal(pkDec.successes[0].notes, "Edited via Lightwarden against real Vaultwarden");
+  pkClient.free();
+  pkManaged.free();
+
+  // 5. Replay protection: re-submitting the same assertion token MUST fail
+  await assert.rejects(() =>
+    api.loginWithPasskey({
+      token: assertOpts.token,
+      deviceResponse: passkeyDeviceResponse,
+      baseUrl: BASE,
+    }),
+  );
+
+  // 6. Test non-PRF passkey (prfStatus === 1) -> login without PRF -> Master Password fallback -> upgrade via PUT /api/webauthn!
+  const attOpts2 = await api.getWebAuthnAttestationOptions(accessToken, authHash, BASE);
+  const { publicKey: ecPub2, privateKey: ecPriv2 } = crypto.generateKeyPairSync("ec", {
+    namedCurve: "P-256",
+  });
+  const jwk2 = ecPub2.export({ format: "jwk" });
+  const credId2 = crypto.randomBytes(32);
+  const coseKey2 = cborMap([
+    [cborInt(1), cborInt(2)],
+    [cborInt(3), cborInt(-7)],
+    [cborInt(-1), cborInt(1)],
+    [cborInt(-2), cborBytes(b64uToBuf(jwk2.x))],
+    [cborInt(-3), cborBytes(b64uToBuf(jwk2.y))],
+  ]);
+  const attAuthData2 = Buffer.concat([
+    rpIdHash,
+    Buffer.from([0x45]),
+    Buffer.from([0, 0, 0, 1]),
+    aaguid,
+    credIdLen,
+    credId2,
+    coseKey2,
+  ]);
+  const attestationObject2 = cborMap([
+    [cborText("fmt"), cborText("none")],
+    [cborText("attStmt"), cborMap([])],
+    [cborText("authData"), cborBytes(attAuthData2)],
+  ]);
+  const createClientData2 = Buffer.from(
+    JSON.stringify({
+      type: "webauthn.create",
+      challenge: attOpts2.options.challenge,
+      origin: webauthnOrigin,
+      crossOrigin: false,
+    }),
+  );
+  const savedLoginOnly = await api.createWebAuthnCredential(
+    accessToken,
+    {
+      name: "E2E Touch ID (Upgradeable)",
+      token: attOpts2.token,
+      deviceResponse: {
+        id: bufToB64u(credId2),
+        rawId: bufToB64u(credId2),
+        type: "public-key",
+        response: {
+          attestationObject: bufToB64u(attestationObject2),
+          clientDataJSON: bufToB64u(createClientData2),
+        },
+      },
+      supportsPrf: true,
+    },
+    BASE,
+  );
+  assert.equal(savedLoginOnly.prfStatus, 1); // Supported, not yet enabled
+
+  // Login with login-only passkey -> no WebAuthnPrfOption -> Master Password fallback still works
+  const assertOpts2 = await api.getWebAuthnLoginAssertionOptions(BASE);
+  const getClientData2 = Buffer.from(
+    JSON.stringify({
+      type: "webauthn.get",
+      challenge: assertOpts2.options.challenge,
+      origin: webauthnOrigin,
+      crossOrigin: false,
+    }),
+  );
+  const getAuthData2 = Buffer.concat([rpIdHash, Buffer.from([0x05]), Buffer.from([0, 0, 0, 2])]);
+  const sig2 = crypto.sign(
+    "sha256",
+    Buffer.concat([getAuthData2, crypto.createHash("sha256").update(getClientData2).digest()]),
+    ecPriv2,
+  );
+  const loginOnlyTok = await api.loginWithPasskey({
+    token: assertOpts2.token,
+    deviceResponse: {
+      id: bufToB64u(credId2),
+      rawId: bufToB64u(credId2),
+      type: "public-key",
+      response: {
+        authenticatorData: bufToB64u(getAuthData2),
+        clientDataJSON: bufToB64u(getClientData2),
+        signature: bufToB64u(sig2),
+        userHandle: bufToB64u(userHandle),
+      },
+      extensions: {},
+    },
+    baseUrl: BASE,
+  });
+  assert.ok(loginOnlyTok.access_token);
+  assert.equal(loginOnlyTok.UserDecryptionOptions?.WebAuthnPrfOption, undefined);
+  assert.ok(loginOnlyTok.Key);
+
+  // Upgrade passkey to PRF vault unlock via POST /api/webauthn/assertion-options + PUT /api/webauthn
+  const updOpts = await api.getWebAuthnUpdateAssertionOptions(accessToken, authHash, BASE);
+  const updClientData = Buffer.from(
+    JSON.stringify({
+      type: "webauthn.get",
+      challenge: updOpts.options.challenge,
+      origin: webauthnOrigin,
+      crossOrigin: false,
+    }),
+  );
+  const updAuthData = Buffer.concat([rpIdHash, Buffer.from([0x05]), Buffer.from([0, 0, 0, 3])]);
+  const updSig = crypto.sign(
+    "sha256",
+    Buffer.concat([updAuthData, crypto.createHash("sha256").update(updClientData).digest()]),
+    ecPriv2,
+  );
+  await api.enableWebAuthnCredentialEncryption(
+    accessToken,
+    {
+      token: updOpts.token,
+      deviceResponse: {
+        id: bufToB64u(credId2),
+        rawId: bufToB64u(credId2),
+        type: "public-key",
+        response: {
+          authenticatorData: bufToB64u(updAuthData),
+          clientDataJSON: bufToB64u(updClientData),
+          signature: bufToB64u(updSig),
+          userHandle: bufToB64u(userHandle),
+        },
+        extensions: {},
+      },
+      encryptedUserKey,
+      encryptedPublicKey,
+      encryptedPrivateKey,
+    },
+    BASE,
+  );
+  const afterUpgrade = await api.listWebAuthnCredentials(accessToken, BASE);
+  const upgraded = afterUpgrade.find((c) => c.id === savedLoginOnly.id);
+  assert.equal(upgraded?.prfStatus, 0); // Enabled!
+
+  // 7. Delete both passkeys & confirm removal
+  await api.deleteWebAuthnCredential(accessToken, savedPasskey.id, authHash, BASE);
+  await api.deleteWebAuthnCredential(accessToken, savedLoginOnly.id, authHash, BASE);
+  const afterDel = await api.listWebAuthnCredentials(accessToken, BASE);
+  assert.equal(afterDel.length, 0);
+  console.log("Real Vaultwarden 1.38.0 Passkey Login + PRF + PUT Upgrade E2E PASSED 100%!");
+}
 
 await api.permanentDeleteCipher(accessToken, loaded.id, BASE);
 await api.deleteFolder(accessToken, createdFolder.id, BASE);

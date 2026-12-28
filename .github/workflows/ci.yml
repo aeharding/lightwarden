@@ -68,8 +68,10 @@ jobs:
       - name: Run hardened real Vaultwarden E2E (read-only + cap_drop ALL + /data symlink)
         run: |
           DATA_VOL=$(docker volume create)
+          NODE_IMG=$(grep -oE 'node:[0-9]+-alpine@sha256:[a-f0-9]{64}' Dockerfile | head -n1)
+          test -n "$NODE_IMG"
           docker run --rm -v "$DATA_VOL:/data" \
-            node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb \
+            "$NODE_IMG" \
             sh -ec 'echo "{\"instanceName\":\"CI Symlink Vault\",\"accent\":\"#8b5cf6\"}" > /data/lightwarden.json && chmod 0700 /data'
           docker run -d --name lw-ci-slim \
             --read-only \
@@ -79,6 +81,7 @@ jobs:
             --security-opt=no-new-privileges:true \
             -p 127.0.0.1:8791:80 \
             -v "$DATA_VOL:/data" \
+            -e DOMAIN=http://localhost:8791 \
             -e SIGNUPS_ALLOWED=true \
             -e I_REALLY_WANT_VOLATILE_STORAGE=true \
             lightwarden:ci-slim
@@ -111,5 +114,5 @@ jobs:
           # Verify standard target serves /alive and clean 404 when /data/lightwarden.json is absent
           curl -fsS http://127.0.0.1:8792/alive >/dev/null
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8792/config.json)" = "404"
-          # Run full E2E + /data/lightwarden.json symlink verification against hardened slim container
-          E2E_BASE_URL=http://127.0.0.1:8791 E2E_EXPECT_CONFIG_NAME="CI Symlink Vault" npm run test:real-vw
+          # Run full E2E + /data/lightwarden.json symlink + Passkey Login/PRF verification against hardened slim container
+          NODE_OPTIONS="--dns-result-order=ipv4first" E2E_BASE_URL=http://localhost:8791 E2E_EXPECT_CONFIG_NAME="CI Symlink Vault" E2E_WEBAUTHN_ORIGIN="http://localhost:8791" npm run test:real-vw

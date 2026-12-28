@@ -5,6 +5,8 @@ import type {
   RawSyncResponse,
   TokenResponse,
   TwoFactorChallenge,
+  WebAuthnCredentialItem,
+  WebAuthnOptionsResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -243,6 +245,68 @@ export async function loginWithSsoCode(params: {
   return { kind: "ok", token: body as unknown as TokenResponse };
 }
 
+export async function getWebAuthnLoginAssertionOptions(
+  baseUrl = "",
+): Promise<WebAuthnOptionsResponse> {
+  const res = await fetch(`${baseUrl}/identity/accounts/webauthn/assertion-options`, {
+    method: "GET",
+    headers: { ...CLIENT_HEADERS, Accept: "application/json" },
+    cache: "no-store",
+  });
+  const body = (await parseJsonSafe(res)) as Record<string, unknown> | null;
+  if (!res.ok || !body || typeof body.token !== "string" || !body.options || typeof body.options !== "object") {
+    throw new ApiError(
+      extractErrorMessage(body, `Passkey sign-in is not available (${res.status})`),
+      res.status,
+      body,
+    );
+  }
+  return {
+    options: body.options as Record<string, unknown>,
+    token: body.token,
+  };
+}
+
+export async function loginWithPasskey(params: {
+  token: string;
+  deviceResponse: Record<string, unknown>;
+  deviceIdentifier?: string;
+  baseUrl?: string;
+}): Promise<TokenResponse> {
+  const ext = params.deviceResponse.extensions;
+  if (ext && typeof ext === "object" && "prf" in (ext as Record<string, unknown>)) {
+    throw new Error("Refusing to send WebAuthn PRF output to the server.");
+  }
+  const form = new URLSearchParams();
+  form.set("scope", "api offline_access");
+  form.set("client_id", "web");
+  form.set("deviceType", "9");
+  form.set("deviceIdentifier", getDeviceIdentifier(params.deviceIdentifier));
+  form.set("deviceName", "Lightwarden Web");
+  form.set("grant_type", "webauthn");
+  form.set("token", params.token);
+  form.set("deviceResponse", JSON.stringify(params.deviceResponse));
+
+  const res = await fetch(`${params.baseUrl ?? ""}/identity/connect/token`, {
+    method: "POST",
+    headers: {
+      ...CLIENT_HEADERS,
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body: form.toString(),
+  });
+  const body = (await parseJsonSafe(res)) as Record<string, unknown> | null;
+  if (!res.ok || !body || typeof body.access_token !== "string") {
+    throw new ApiError(
+      extractErrorMessage(body, `Passkey sign-in failed (${res.status})`),
+      res.status,
+      body,
+    );
+  }
+  return body as unknown as TokenResponse;
+}
+
 export async function refreshAccessToken(
   refreshToken: string,
   baseUrl = "",
@@ -270,7 +334,7 @@ export async function refreshAccessToken(
 
 const CLIENT_HEADERS: Record<string, string> = {
   "Bitwarden-Client-Name": "web",
-  "Bitwarden-Client-Version": "2026.1.0",
+  "Bitwarden-Client-Version": "2026.12.0",
 };
 
 async function apiRequest<T>(
@@ -342,24 +406,31 @@ export function serializeCipherForVaultwarden(
   encrypted: Cipher,
   encryptedFor: string,
   originalRaw?: Record<string, unknown>,
+  encryptedByKeyId?: string,
 ): Record<string, unknown> {
+  const isV2Blob = typeof encrypted.data === "string" && encrypted.data.length > 0;
   const payload: Record<string, unknown> = {
     type: encrypted.type,
     folderId: encrypted.folderId ?? null,
     organizationId: encrypted.organizationId ?? null,
-    name: encrypted.name ?? null,
-    notes: encrypted.notes ?? null,
     favorite: Boolean(encrypted.favorite),
     reprompt: encrypted.reprompt ?? 0,
     key: encrypted.key ?? null,
     encryptedFor,
-    login: encrypted.login ?? null,
-    card: encrypted.card ?? null,
-    identity: encrypted.identity ?? null,
-    secureNote: encrypted.secureNote ?? null,
-    sshKey: encrypted.sshKey ?? null,
-    fields: encrypted.fields ?? null,
-    passwordHistory: encrypted.passwordHistory ?? null,
+    ...(encryptedByKeyId ? { encryptedByKeyId } : {}),
+    ...(isV2Blob
+      ? { data: encrypted.data }
+      : {
+          name: encrypted.name ?? null,
+          notes: encrypted.notes ?? null,
+          login: encrypted.login ?? null,
+          card: encrypted.card ?? null,
+          identity: encrypted.identity ?? null,
+          secureNote: encrypted.secureNote ?? null,
+          sshKey: encrypted.sshKey ?? null,
+          fields: encrypted.fields ?? null,
+          passwordHistory: encrypted.passwordHistory ?? null,
+        }),
   };
 
   // CRITICAL: When upgrading a legacy cipher (no original key) that already has attachments
@@ -419,8 +490,9 @@ export function createCipher(
   encrypted: Cipher,
   encryptedFor: string,
   baseUrl = "",
+  encryptedByKeyId?: string,
 ): Promise<Record<string, unknown>> {
-  const payload = serializeCipherForVaultwarden(encrypted, encryptedFor);
+  const payload = serializeCipherForVaultwarden(encrypted, encryptedFor, undefined, encryptedByKeyId);
   if (encrypted.organizationId) {
     return apiRequest("/api/ciphers/create", accessToken, {
       method: "POST",
@@ -442,8 +514,9 @@ export function updateCipher(
   encryptedFor: string,
   originalRaw?: Record<string, unknown>,
   baseUrl = "",
+  encryptedByKeyId?: string,
 ): Promise<Record<string, unknown>> {
-  const payload = serializeCipherForVaultwarden(encrypted, encryptedFor, originalRaw);
+  const payload = serializeCipherForVaultwarden(encrypted, encryptedFor, originalRaw, encryptedByKeyId);
   return apiRequest(`/api/ciphers/${encodeURIComponent(id)}`, accessToken, {
     method: "PUT",
     body: payload,
@@ -675,5 +748,106 @@ export function deleteAttachment(
     `/api/ciphers/${encodeURIComponent(cipherId)}/attachment/${encodeURIComponent(attachmentId)}`,
     accessToken,
     { method: "DELETE", baseUrl },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Vaultwarden 1.38+ Passkey Login Credential Management (/api/webauthn)
+// ---------------------------------------------------------------------------
+
+export async function listWebAuthnCredentials(
+  accessToken: string,
+  baseUrl = "",
+): Promise<WebAuthnCredentialItem[]> {
+  const res = await apiRequest<{ data?: WebAuthnCredentialItem[] }>("/api/webauthn", accessToken, {
+    baseUrl,
+  });
+  return Array.isArray(res?.data) ? res.data : [];
+}
+
+export function getWebAuthnAttestationOptions(
+  accessToken: string,
+  masterPasswordHash: string,
+  baseUrl = "",
+): Promise<WebAuthnOptionsResponse> {
+  return apiRequest<WebAuthnOptionsResponse>("/api/webauthn/attestation-options", accessToken, {
+    method: "POST",
+    body: { masterPasswordHash },
+    baseUrl,
+  });
+}
+
+export function getWebAuthnUpdateAssertionOptions(
+  accessToken: string,
+  masterPasswordHash: string,
+  baseUrl = "",
+): Promise<WebAuthnOptionsResponse> {
+  return apiRequest<WebAuthnOptionsResponse>("/api/webauthn/assertion-options", accessToken, {
+    method: "POST",
+    body: { masterPasswordHash },
+    baseUrl,
+  });
+}
+
+export async function createWebAuthnCredential(
+  accessToken: string,
+  payload: {
+    name: string;
+    token: string;
+    deviceResponse: Record<string, unknown>;
+    supportsPrf: boolean;
+    encryptedUserKey?: string;
+    encryptedPublicKey?: string;
+    encryptedPrivateKey?: string;
+  },
+  baseUrl = "",
+): Promise<WebAuthnCredentialItem> {
+  const ext = payload.deviceResponse.extensions;
+  if (ext && typeof ext === "object" && "prf" in (ext as Record<string, unknown>)) {
+    throw new Error("Refusing to send WebAuthn PRF output to the server.");
+  }
+  return apiRequest<WebAuthnCredentialItem>("/api/webauthn", accessToken, {
+    method: "POST",
+    body: payload,
+    baseUrl,
+  });
+}
+
+export async function enableWebAuthnCredentialEncryption(
+  accessToken: string,
+  payload: {
+    token: string;
+    deviceResponse: Record<string, unknown>;
+    encryptedUserKey: string;
+    encryptedPublicKey: string;
+    encryptedPrivateKey: string;
+  },
+  baseUrl = "",
+): Promise<void> {
+  const ext = payload.deviceResponse.extensions;
+  if (ext && typeof ext === "object" && "prf" in (ext as Record<string, unknown>)) {
+    throw new Error("Refusing to send WebAuthn PRF output to the server.");
+  }
+  return apiRequest<void>("/api/webauthn", accessToken, {
+    method: "PUT",
+    body: payload,
+    baseUrl,
+  });
+}
+
+export function deleteWebAuthnCredential(
+  accessToken: string,
+  credentialId: string,
+  masterPasswordHash: string,
+  baseUrl = "",
+): Promise<void> {
+  return apiRequest<void>(
+    `/api/webauthn/${encodeURIComponent(credentialId)}/delete`,
+    accessToken,
+    {
+      method: "POST",
+      body: { masterPasswordHash },
+      baseUrl,
+    },
   );
 }

@@ -5,7 +5,7 @@
 #   - standard (default): FROM scratch + byte-for-byte unmodified official Vaultwarden
 
 # 1. Build the ultralight Lightwarden frontend on the native builder architecture
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS frontend
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS frontend
 WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
@@ -28,15 +28,16 @@ RUN SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" node /build/scripts/pack-web-vault.
 FROM scratch AS web-vault-tarball
 COPY --from=web-vault-tarball-build /out/lightwarden-web-vault.tar.gz /lightwarden-web-vault.tar.gz
 
-# 3. Extract the official audited static Vaultwarden 1.37.5 binary + CA bundle
-FROM vaultwarden/server:1.37.5-alpine@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191 AS vaultwarden
-RUN ! ldd /vaultwarden 2>&1 | grep -q '=>' \
+# 3. Extract the official audited static Vaultwarden 1.38.0 binary + CA bundle
+FROM vaultwarden/server:1.38.0-alpine@sha256:2a74f1a9c84a5c51a516e506628b0ceadc4b86d59612857a724f4a0f91aa9707 AS vaultwarden
+RUN test -x /vaultwarden \
+    && ! ldd /vaultwarden 2>&1 | grep -q '=>' \
     && mkdir -p /empty-data /empty-tmp \
     && chmod 0700 /empty-data \
     && chmod 1777 /empty-tmp
 
 # 4. Pinned official UPX 5.0.2 binary (verified by SHA-256; zero unpinned apk add)
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS upx-tool
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS upx-tool
 ARG BUILDARCH
 ARG UPX_VERSION=5.0.2
 ARG UPX_SHA256_AMD64=ddc2654063fe4dc80d95b420788494e4db078ebb01a650692d623b5a9906e61e
@@ -60,17 +61,23 @@ COPY --from=vaultwarden /vaultwarden /tmp/vaultwarden
 RUN upx --lzma /tmp/vaultwarden -o /vaultwarden-slim \
     && chmod 0755 /vaultwarden-slim
 
-# 6. Smoke-verify the packed binary executes cleanly on the target architecture
-FROM vaultwarden AS vaultwarden-slim-verify
+# 6. Smoke-verify both static binaries execute cleanly inside FROM scratch on target arch
+FROM scratch AS vaultwarden-slim-verify
 COPY --from=vaultwarden-packer /vaultwarden-slim /vaultwarden-slim
-RUN /vaultwarden-slim --version
+COPY --from=vaultwarden /empty-tmp /tmp
+RUN ["/vaultwarden-slim", "--version"]
+
+FROM scratch AS vaultwarden-std-verify
+COPY --from=vaultwarden /vaultwarden /vaultwarden
+COPY --from=vaultwarden /empty-tmp /tmp
+RUN ["/vaultwarden", "--version"]
 
 # 7. Slim scratch runtime (~13.5–14.5 MiB extracted; UPX-packed static binary)
 FROM scratch AS slim
 LABEL org.opencontainers.image.title="Lightwarden (Slim)" \
       org.opencontainers.image.description="Lightweight web vault for Vaultwarden powered by Bitwarden's official Rust WASM SDK (UPX-packed slim variant)" \
       org.opencontainers.image.source="https://github.com/aeharding/lightwarden" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT AND GPL-3.0-only AND AGPL-3.0-only"
 
 COPY --from=vaultwarden /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=vaultwarden-slim-verify /vaultwarden-slim /vaultwarden
@@ -96,10 +103,10 @@ FROM scratch AS standard
 LABEL org.opencontainers.image.title="Lightwarden" \
       org.opencontainers.image.description="Lightweight web vault for Vaultwarden powered by Bitwarden's official Rust WASM SDK" \
       org.opencontainers.image.source="https://github.com/aeharding/lightwarden" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT AND GPL-3.0-only AND AGPL-3.0-only"
 
 COPY --from=vaultwarden /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=vaultwarden /vaultwarden /vaultwarden
+COPY --from=vaultwarden-std-verify /vaultwarden /vaultwarden
 COPY --from=vaultwarden /empty-data /data
 COPY --from=vaultwarden /empty-tmp /tmp
 COPY --from=frontend /web-vault /web-vault

@@ -20,7 +20,7 @@
 
 Official `vaultwarden/server:alpine` ships Bitwarden's full Angular web vault (~162 MB of enterprise billing, orgs, and 60+ locale packs).
 
-**Lightwarden** keeps the official **Vaultwarden 1.37.5** backend (so all official Bitwarden mobile, desktop, browser, and CLI clients work unchanged) and replaces `/web-vault` with a fast Preact UI backed by `@bitwarden/sdk-internal` (Bitwarden's official Rust crypto compiled to WebAssembly).
+**Lightwarden** keeps the official **Vaultwarden 1.38.0** backend (so all official Bitwarden mobile, desktop, browser, and CLI clients work unchanged) and replaces `/web-vault` with a fast Preact UI backed by `@bitwarden/sdk-internal` (Bitwarden's official Rust crypto compiled to WebAssembly).
 
 | Container Image | Compressed | Extracted (Disk / Flash) | Vaultwarden Binary |
 | --- | ---: | ---: | --- |
@@ -56,8 +56,9 @@ Download `lightwarden-web-vault.tar.gz` (**~3.3 MiB** vs ~162 MB for the officia
 
 ## Features
 
-- **Official Bitwarden Cryptography:** PBKDF2-SHA256, Argon2id, vault & folder encryption, v2 encrypted attachments, TOTP, and password/passphrase generation all run through `@bitwarden/sdk-internal`.
-- **2FA & Hardware Keys:** WebAuthn / FIDO2 (`provider = 7`), Authenticator TOTP, YubiKey OTP, and Email 2FA — plus CSP-hardened Bitwarden client connectors (`/sso-connector.html`, `/webauthn-fallback-connector.html`, `/webauthn-connector.html`, `/webauthn-mobile-connector.html`, and `/redirect-connector.html`) for browser extensions, desktop, and mobile apps.
+- **Official Bitwarden Cryptography:** PBKDF2-SHA256, Argon2id, V1 & V2 account encryption, vault & folder encryption, v2 encrypted attachments, TOTP, and password/passphrase generation all run through `@bitwarden/sdk-internal`.
+- **Passkey Login & WebAuthn PRF Unlock:** Zero-typing discoverable FIDO2 passkey login with Bitwarden-compatible WebAuthn PRF vault decryption (`SHA-256("passwordless-login")` + HKDF-Expand + `PasskeyPrf` RSA wrapping, zero secrets in `localStorage`), plus full passkey enrollment/upgrade/deletion in **Settings & Export**.
+- **2FA, SSO & Hardware Keys:** WebAuthn / FIDO2 (`provider = 7`), Authenticator TOTP, YubiKey OTP, Email 2FA, Vaultwarden OIDC SSO — plus CSP-hardened Bitwarden client connectors (`/sso-connector.html`, `/webauthn-fallback-connector.html`, `/webauthn-connector.html`, `/webauthn-mobile-connector.html`, and `/redirect-connector.html`) for browser extensions, desktop, and mobile apps.
 - **Policy & Round-Trip Safety:** Enforces Master Password Re-prompt (`reprompt === 1`), organization `viewPassword === false`, Master Password re-verification on plaintext export, and preserves passkeys (`fido2Credentials`), linked fields, password history, custom fields, and attachments on edit.
 - **Fast Daily Workflow:** `⌘K` command palette, keyboard navigation & mnemonic shortcuts, Shift+click bulk move/trash/restore, drag-and-drop encrypted attachments, offline TOTP QR codes, Vault Health audit, and Bitwarden JSON export.
 
@@ -65,7 +66,7 @@ Download `lightwarden-web-vault.tar.gz` (**~3.3 MiB** vs ~162 MB for the officia
 
 Lightwarden uses a **single `/data` volume** — no extra mounts or sidecars:
 
-1. Open **Config & Export → Instance Config Generator** in the app to live-preview your instance name, theme, preset or custom hex accent color, density, auto-lock, clipboard clear, and login splash setting.
+1. Open **Settings & Export → Instance Config Generator** in the app to live-preview your instance name, theme, preset or custom hex accent color, density, auto-lock, clipboard clear, and login splash setting.
 2. Click **Download `lightwarden.json`** and place it in `/data/lightwarden.json`.
 3. *(Optional)* Drop a custom login splash image at `/data/lightwarden-welcome.webp`.
 
@@ -88,18 +89,18 @@ Every release is an **Immutable GitHub Release** anchoring `lightwarden-web-vaul
 gh attestation verify oci://ghcr.io/aeharding/lightwarden@sha256:<digest> \
   --repo aeharding/lightwarden \
   --signer-workflow aeharding/lightwarden/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.3 \
+  --source-ref refs/tags/<tag> \
   --deny-self-hosted-runners
 ```
 
 ### Verify the immutable release & web-vault tarball
 
 ```bash
-gh release verify v0.1.3 -R aeharding/lightwarden
+gh release verify <tag> -R aeharding/lightwarden
 gh attestation verify lightwarden-web-vault.tar.gz \
   --repo aeharding/lightwarden \
   --signer-workflow aeharding/lightwarden/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.3 \
+  --source-ref refs/tags/<tag> \
   --deny-self-hosted-runners
 ```
 

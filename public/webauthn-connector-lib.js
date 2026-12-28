@@ -75,16 +75,33 @@
     }
   }
 
-  function validateParentOrigin(rawParent) {
+  function sanitizeDisplayText(value, maxLen = 160) {
+    if (value == null) return null;
+    const cleaned = String(value)
+      .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "")
+      .trim();
+    return cleaned ? cleaned.slice(0, maxLen) : null;
+  }
+
+  function validateParentOrigin(rawParent, currentOrigin) {
     if (!rawParent || typeof rawParent !== "string") {
       return null;
     }
-    const decoded = safeDecodeURIComponent(rawParent);
+    let candidate = rawParent.trim();
     let url;
     try {
-      url = new URL(decoded);
+      url = new URL(candidate);
     } catch {
-      throw new Error("Invalid parent URL.");
+      const decoded = safeDecodeURIComponent(candidate);
+      if (!decoded || decoded === candidate) {
+        throw new Error("Invalid parent URL.");
+      }
+      candidate = decoded.trim();
+      try {
+        url = new URL(candidate);
+      } catch {
+        throw new Error("Invalid parent URL.");
+      }
     }
     const isLocalHttp =
       url.protocol === "http:" &&
@@ -102,9 +119,28 @@
     if (!isFile && !computedOrigin) {
       throw new Error("Invalid parent origin.");
     }
+    if (url.protocol === "https:") {
+      if (!currentOrigin || computedOrigin !== currentOrigin) {
+        throw new Error("Cross-origin HTTPS parent is not allowed.");
+      }
+    } else if (isLocalHttp) {
+      let cur;
+      try {
+        cur = currentOrigin ? new URL(currentOrigin) : null;
+      } catch {
+        cur = null;
+      }
+      const curIsLocalHttp =
+        cur &&
+        cur.protocol === "http:" &&
+        (cur.hostname === "localhost" || cur.hostname === "127.0.0.1");
+      if (!curIsLocalHttp || computedOrigin !== currentOrigin) {
+        throw new Error("Cross-origin HTTP parent is not allowed.");
+      }
+    }
     const targetOrigin = isFile ? "*" : computedOrigin;
     const expectedOrigin = isFile ? null : computedOrigin;
-    return { parentUrl: decoded, targetOrigin, expectedOrigin, isFile };
+    return { parentUrl: candidate, targetOrigin, expectedOrigin, isFile };
   }
 
   function resolveDeeplinkCallback(deeplinkScheme, payloadObj, hostname) {
@@ -140,26 +176,48 @@
     if (!parsed || typeof parsed !== "object" || typeof parsed.challenge !== "string") {
       throw new Error("Invalid WebAuthn challenge.");
     }
-    if (parsed.extensions == null) {
-      delete parsed.extensions;
+    if (!Array.isArray(parsed.allowCredentials) || parsed.allowCredentials.length === 0) {
+      throw new Error("WebAuthn 2FA connector requires explicit allowCredentials.");
     }
-    parsed.challenge = decodeBase64ToBytes(parsed.challenge);
-    if (Array.isArray(parsed.allowCredentials)) {
-      parsed.allowCredentials = parsed.allowCredentials.map((cred) => {
+    const options = {
+      challenge: decodeBase64ToBytes(parsed.challenge),
+      allowCredentials: parsed.allowCredentials.map((cred) => {
         if (!cred || typeof cred !== "object" || typeof cred.id !== "string") {
           throw new Error("Invalid WebAuthn credential descriptor.");
         }
         const normalized = {
-          ...cred,
+          type: cred.type === "public-key" ? "public-key" : "public-key",
           id: decodeBase64ToBytes(cred.id),
         };
-        if (normalized.transports == null) {
-          delete normalized.transports;
+        if (Array.isArray(cred.transports) && cred.transports.length > 0) {
+          normalized.transports = cred.transports.filter((t) => typeof t === "string");
         }
         return normalized;
-      });
+      }),
+    };
+    if (typeof parsed.rpId === "string" && parsed.rpId) {
+      options.rpId = parsed.rpId;
     }
-    return parsed;
+    if (typeof parsed.timeout === "number" && Number.isFinite(parsed.timeout) && parsed.timeout > 0) {
+      options.timeout = Math.min(parsed.timeout, 300000);
+    }
+    if (
+      parsed.userVerification === "required" ||
+      parsed.userVerification === "preferred" ||
+      parsed.userVerification === "discouraged"
+    ) {
+      options.userVerification = parsed.userVerification;
+    }
+    // Only forward legacy FIDO U2F appid extension; never forward prf or largeBlob in 2FA connectors.
+    if (
+      parsed.extensions &&
+      typeof parsed.extensions === "object" &&
+      typeof parsed.extensions.appid === "string" &&
+      parsed.extensions.appid
+    ) {
+      options.extensions = { appid: parsed.extensions.appid };
+    }
+    return options;
   }
 
   function serializeAssertion(credential) {
@@ -167,10 +225,22 @@
       throw new Error("Invalid WebAuthn credential response.");
     }
     const resp = credential.response;
-    const extensions =
+    const rawExtensions =
       typeof credential.getClientExtensionResults === "function"
         ? credential.getClientExtensionResults()
         : {};
+    const extensions = {};
+    if (rawExtensions && typeof rawExtensions === "object") {
+      if (typeof rawExtensions.appid === "boolean") {
+        extensions.appid = rawExtensions.appid;
+      }
+      if (Array.isArray(rawExtensions.uvm)) {
+        extensions.uvm = rawExtensions.uvm;
+      }
+    }
+    if ("prf" in extensions) {
+      throw new Error("Refusing to serialize WebAuthn PRF output in connector.");
+    }
     return JSON.stringify({
       id: credential.id,
       rawId: bytesToBase64Url(credential.rawId),
@@ -184,13 +254,13 @@
     });
   }
 
-  function parseFallbackParams(search) {
+  function parseFallbackParams(search, currentOrigin) {
     const params = new URLSearchParams(search || "");
     const rawParent = params.get("parent");
     if (!rawParent) {
       throw new Error("No parent origin provided.");
     }
-    const parentInfo = validateParentOrigin(rawParent);
+    const parentInfo = validateParentOrigin(rawParent, currentOrigin);
     const rawData = params.get("data");
     if (!rawData) {
       throw new Error("No WebAuthn challenge data provided.");
@@ -213,11 +283,11 @@
     return {
       parentInfo,
       rawOptionsJson,
-      locale: params.get("locale") || "en",
+      locale: sanitizeDisplayText(params.get("locale"), 32) || "en",
     };
   }
 
-  function parseConnectorParams(search, hostname) {
+  function parseConnectorParams(search, hostname, currentOrigin, mobileOnly = false) {
     const params = new URLSearchParams(search || "");
     const rawParent = params.get("parent");
     const rawData = params.get("data");
@@ -234,12 +304,12 @@
 
     if (params.get("v") === "1") {
       rawOptionsJson = decodeUtf8Base64(rawData);
-      headerText = safeDecodeURIComponent(params.get("headerText"));
-      btnText = safeDecodeURIComponent(params.get("btnText"));
-      btnAwaitingInteractionText = safeDecodeURIComponent(
+      headerText = sanitizeDisplayText(params.get("headerText"));
+      btnText = sanitizeDisplayText(params.get("btnText"));
+      btnAwaitingInteractionText = sanitizeDisplayText(
         params.get("btnAwaitingInteractionText"),
       );
-      btnReturnText = safeDecodeURIComponent(params.get("btnReturnText"));
+      btnReturnText = sanitizeDisplayText(params.get("btnReturnText"));
       deeplink = resolveDeeplinkCallback(params.get("deeplinkScheme"), null, hostname);
     } else {
       let wrapper;
@@ -252,18 +322,23 @@
         throw new Error("Missing WebAuthn options in payload.");
       }
       rawOptionsJson = wrapper.data;
-      headerText = safeDecodeURIComponent(wrapper.headerText);
-      btnText = safeDecodeURIComponent(wrapper.btnText);
-      btnAwaitingInteractionText = safeDecodeURIComponent(
-        wrapper.btnAwaitingInteractionText,
+      headerText = sanitizeDisplayText(safeDecodeURIComponent(wrapper.headerText));
+      btnText = sanitizeDisplayText(safeDecodeURIComponent(wrapper.btnText));
+      btnAwaitingInteractionText = sanitizeDisplayText(
+        safeDecodeURIComponent(wrapper.btnAwaitingInteractionText),
       );
-      btnReturnText = safeDecodeURIComponent(wrapper.btnReturnText);
+      btnReturnText = sanitizeDisplayText(safeDecodeURIComponent(wrapper.btnReturnText));
       deeplink = resolveDeeplinkCallback(params.get("deeplinkScheme"), wrapper, hostname);
+    }
+
+    if (mobileOnly && !deeplink) {
+      throw new Error("Mobile WebAuthn connector requires a deeplink flow.");
     }
 
     // Mobile deeplink flows (e.g. Bitwarden iOS passing v=2&parent=bitwarden://webauthn-callback)
     // always return via the pinned deeplink URI and never use window.parent.postMessage.
-    const parentInfo = !deeplink && rawParent ? validateParentOrigin(rawParent) : null;
+    const parentInfo =
+      !deeplink && rawParent ? validateParentOrigin(rawParent, currentOrigin) : null;
 
     if (!parentInfo && !deeplink) {
       throw new Error("No return target provided.");

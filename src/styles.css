@@ -2867,6 +2867,55 @@ input[type="checkbox"]:disabled,
   letter-spacing: 0.02em;
 }
 
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-subtle);
+  font-size: 12px;
+  margin: 2px 0;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.auth-alt-row {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.auth-alt-row.two-col {
+  grid-template-columns: 1fr 1fr;
+}
+
+.passkey-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.passkey-list {
+  border-top: 1px solid var(--border);
+  margin: 4px -16px -14px;
+}
+
+.passkey-row-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .welcome-preview-row {
   display: flex;
   align-items: center;

@@ -64,6 +64,19 @@ async function buildAuthorizeUrl(request: SsoRequest): Promise<string> {
   return authorize.href;
 }
 
+const SSO_ERROR_MESSAGES: Record<string, string> = {
+  access_denied: "SSO sign-in was cancelled.",
+  invalid_request: "The SSO sign-in request was invalid. Please try again.",
+  unauthorized_client: "This client is not authorized for SSO sign-in.",
+  server_error: "The identity provider encountered an error. Please try again.",
+  temporarily_unavailable: "The identity provider is temporarily unavailable. Please try again.",
+};
+
+function mapSsoErrorCode(rawCode: string): string {
+  const code = rawCode.trim().toLowerCase();
+  return SSO_ERROR_MESSAGES[code] ?? "SSO sign-in failed. Please try again.";
+}
+
 export function SsoBridge({
   onWebCode,
   onCancel,
@@ -81,9 +94,12 @@ export function SsoBridge({
         const hashQuery = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
         const returnedError = hashQuery.get("error");
         if (returnedError) {
-          sessionStorage.removeItem(WEB_SSO_STORAGE_KEY);
+          const hadPending = Boolean(sessionStorage.getItem(WEB_SSO_STORAGE_KEY));
+          if (hadPending) {
+            sessionStorage.removeItem(WEB_SSO_STORAGE_KEY);
+          }
           window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-          throw new Error(returnedError);
+          throw new Error(mapSsoErrorCode(returnedError));
         }
         const code = hashQuery.get("code");
         const returnedState = hashQuery.get("state");

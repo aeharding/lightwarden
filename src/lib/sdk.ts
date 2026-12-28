@@ -6,7 +6,14 @@ import type {
 } from "@bitwarden/sdk-internal";
 import * as bg from "@bitwarden/sdk-internal/bitwarden_wasm_internal_bg.js";
 import { wasmIsGzipped, wasmUrl } from "virtual:bitwarden-wasm-gz-url";
+import {
+  buildAccountCryptographicState,
+  derivePrfSymmetricKey,
+  getPasskeyPrfSalt,
+  normalizeV2UpgradeToken,
+} from "./passkeyCrypto";
 import type {
+  AccountKeysRaw,
   Cipher,
   CipherView,
   Folder,
@@ -16,7 +23,15 @@ import type {
   SdkCipherView,
   SdkFolder,
   SdkFolderView,
+  V2UpgradeTokenRaw,
 } from "./types";
+
+export {
+  buildAccountCryptographicState,
+  derivePrfSymmetricKey,
+  getPasskeyPrfSalt,
+  normalizeV2UpgradeToken,
+};
 
 let initPromise: Promise<void> | null = null;
 
@@ -166,7 +181,9 @@ export async function deriveMasterPasswordHash(
   const client = new bg.PasswordManagerClient(null, null, managed);
   try {
     const tmpUserKey = bg.PureCrypto.make_user_key_aes256_cbc_hmac();
-    const tmpRsa = bg.PureCrypto.rsa_generate_keypair();
+    const tmpRsa = bg.PureCrypto.make_public_key_encryption_private_key(
+      bg.PublicKeyEncryptionAlgorithm.RsaOaepSha1,
+    );
     let tmpEncKey: string;
     let tmpEncPriv: string;
     try {
@@ -176,7 +193,7 @@ export async function deriveMasterPasswordHash(
         normalizedEmail,
         kdf,
       );
-      tmpEncPriv = bg.PureCrypto.wrap_decapsulation_key(tmpRsa, tmpUserKey);
+      tmpEncPriv = bg.PureCrypto.wrap_public_key_encryption_private_key(tmpRsa, tmpUserKey);
     } finally {
       tmpUserKey.fill(0);
       tmpRsa.fill(0);
@@ -213,6 +230,42 @@ function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+export interface PasskeyPrfKeySet {
+  encryptedUserKey: string;
+  encryptedPublicKey: string;
+  encryptedPrivateKey: string;
+}
+
+/**
+ * Unwraps the server-stored Passkey PRF keyset to recover the account UserKey (base64)
+ * using Bitwarden's official PureCrypto WASM primitives (zero custom crypto).
+ */
+export async function unwrapUserKeyWithPrf(params: {
+  prfOutput: ArrayBuffer | Uint8Array;
+  encryptedPrivateKey: string;
+  encryptedUserKey: string;
+}): Promise<string> {
+  await initBitwardenSdk();
+  const prfKey = await derivePrfSymmetricKey(params.prfOutput);
+  let privKey: Uint8Array | null = null;
+  try {
+    privKey = bg.PureCrypto.unwrap_public_key_encryption_private_key(
+      params.encryptedPrivateKey,
+      prfKey,
+    );
+    return String(
+      bg.PureCrypto.decapsulate_key_unsigned(
+        params.encryptedUserKey,
+        privKey,
+        bg.UnsignedSharedKeyNamespace.PasskeyPrf,
+      ),
+    );
+  } finally {
+    prfKey.fill(0);
+    privKey?.fill(0);
+  }
+}
+
 export interface EncryptedAttachmentPayload {
   encryptedFileName: string;
   encryptedKey: string;
@@ -222,11 +275,15 @@ export interface EncryptedAttachmentPayload {
 export interface EncryptedCipherPayload {
   cipher: Cipher;
   encryptedFor: string;
+  encryptedByKeyId?: string;
 }
 
 export interface VaultCryptoSession {
   readonly sdkVersion: string;
+  readonly hasMasterPassword: boolean;
   verifyMasterPassword(password: string): boolean;
+  deriveMasterPasswordHash(password: string): Promise<string>;
+  createPasskeyPrfKeySet(prfOutput: ArrayBuffer | Uint8Array): Promise<PasskeyPrfKeySet>;
   initOrgCrypto(orgKeys: Map<string, string>): Promise<void>;
   decryptCiphers(rawCiphers: Cipher[]): Promise<{ successes: CipherView[]; failures: Cipher[] }>;
   encryptCipher(view: CipherView): Promise<EncryptedCipherPayload>;
@@ -252,10 +309,15 @@ export interface VaultCryptoSession {
 export async function createVaultCryptoSession(params: {
   userId: string;
   email: string;
-  password: string;
+  masterPasswordSalt?: string | null;
+  hasMasterPassword?: boolean;
+  password?: string;
+  decryptedUserKeyB64?: string;
   kdf: Kdf;
-  encryptedUserKey: string;
+  encryptedUserKey?: string | null;
   encryptedPrivateKey?: string | null;
+  accountKeys?: AccountKeysRaw | null;
+  v2UpgradeToken?: V2UpgradeTokenRaw | null;
   origin?: string;
 }): Promise<VaultCryptoSession> {
   await initBitwardenSdk();
@@ -266,53 +328,104 @@ export async function createVaultCryptoSession(params: {
     {
       identityUrl: `${baseOrigin}/identity`,
       apiUrl: `${baseOrigin}/api`,
-      userAgent: "Lightwarden/0.1",
+      userAgent: "Lightwarden/0.2",
     },
     managed,
   );
 
+  // Extract only non-secret config so returned closures NEVER retain params.password or params.decryptedUserKeyB64
   const normalizedEmail = params.email.trim().toLowerCase();
+  const mpSalt =
+    typeof params.masterPasswordSalt === "string" && params.masterPasswordSalt.length > 0
+      ? params.masterPasswordSalt
+      : normalizedEmail;
+  const sessionKdf: Kdf = params.kdf;
+  let sessionEncryptedUserKey: string | null = params.encryptedUserKey ?? null;
+  const hasMasterPassword = params.hasMasterPassword !== false && Boolean(sessionEncryptedUserKey);
+  const upgradeToken = normalizeV2UpgradeToken(params.v2UpgradeToken);
 
-  // Vaultwarden accounts almost always include a wrapped RSA private key.
-  // If a very old account lacks one, derive a throwaway wrapped key only in memory
-  // so V1 SDK crypto initialization succeeds for personal items.
-  let privateKeyEnc = params.encryptedPrivateKey ?? undefined;
-  if (!privateKeyEnc) {
-    const userKey = bg.PureCrypto.decrypt_user_key_with_master_password(
-      params.encryptedUserKey,
-      params.password,
-      normalizedEmail,
-      params.kdf,
-    );
-    const ephemeralRsa = bg.PureCrypto.rsa_generate_keypair();
+  let accountState = buildAccountCryptographicState({
+    accountKeys: params.accountKeys,
+    encryptedPrivateKey: params.encryptedPrivateKey,
+  });
+
+  // Vaultwarden accounts almost always include a wrapped RSA/ML-KEM private key.
+  // If a very old V1 account lacks one, derive a throwaway wrapped key only in memory
+  // so SDK crypto initialization succeeds for personal items.
+  if (!accountState) {
+    let userKey: Uint8Array | null = null;
+    let ephemeralRsa: Uint8Array | null = null;
     try {
-      privateKeyEnc = bg.PureCrypto.wrap_decapsulation_key(ephemeralRsa, userKey);
+      if (params.decryptedUserKeyB64) {
+        userKey = base64ToBytes(params.decryptedUserKeyB64);
+      } else if (params.password && sessionEncryptedUserKey) {
+        userKey = bg.PureCrypto.decrypt_user_key_with_master_password(
+          sessionEncryptedUserKey,
+          params.password,
+          mpSalt,
+          sessionKdf,
+        );
+      } else {
+        throw new Error("Missing key material to initialize vault cryptography.");
+      }
+      ephemeralRsa = bg.PureCrypto.make_public_key_encryption_private_key(
+        bg.PublicKeyEncryptionAlgorithm.RsaOaepSha1,
+      );
+      const wrappedPriv = bg.PureCrypto.wrap_public_key_encryption_private_key(
+        ephemeralRsa,
+        userKey,
+      );
+      accountState = { V1: { private_key: wrappedPriv as never } };
+    } catch (err) {
+      client.free();
+      managed.free();
+      throw err;
     } finally {
-      userKey.fill(0);
-      ephemeralRsa.fill(0);
+      userKey?.fill(0);
+      ephemeralRsa?.fill(0);
     }
   }
 
-  await client.crypto().initialize_user_crypto({
-    userId: params.userId as never,
-    kdfParams: params.kdf,
-    email: normalizedEmail,
-    accountCryptographicState: {
-      V1: {
-        private_key: privateKeyEnc as never,
-      },
-    },
-    method: {
-      masterPasswordUnlock: {
-        password: params.password,
-        master_password_unlock: {
-          kdf: params.kdf,
-          masterKeyWrappedUserKey: params.encryptedUserKey as never,
-          salt: normalizedEmail,
+  try {
+    if (params.decryptedUserKeyB64) {
+      await client.crypto().initialize_user_crypto({
+        userId: params.userId as never,
+        kdfParams: sessionKdf,
+        email: normalizedEmail,
+        accountCryptographicState: accountState,
+        ...(upgradeToken ? { upgradeToken } : {}),
+        method: {
+          decryptedKey: {
+            decrypted_user_key: params.decryptedUserKeyB64,
+          },
         },
-      },
-    },
-  });
+      });
+    } else if (params.password && sessionEncryptedUserKey) {
+      await client.crypto().initialize_user_crypto({
+        userId: params.userId as never,
+        kdfParams: sessionKdf,
+        email: normalizedEmail,
+        accountCryptographicState: accountState,
+        ...(upgradeToken ? { upgradeToken } : {}),
+        method: {
+          masterPasswordUnlock: {
+            password: params.password,
+            master_password_unlock: {
+              kdf: sessionKdf,
+              masterKeyWrappedUserKey: sessionEncryptedUserKey as never,
+              salt: mpSalt,
+            },
+          },
+        },
+      });
+    } else {
+      throw new Error("Missing credentials to unlock vault.");
+    }
+  } catch (err) {
+    client.free();
+    managed.free();
+    throw err;
+  }
 
   const sdkVersion = client.version();
   let destroyed = false;
@@ -323,20 +436,62 @@ export async function createVaultCryptoSession(params: {
 
   return {
     sdkVersion,
+    hasMasterPassword,
     verifyMasterPassword(password: string): boolean {
       assertAlive();
-      if (!password) return false;
+      if (!password || !sessionEncryptedUserKey) return false;
       try {
         const unwrapped = bg.PureCrypto.decrypt_user_key_with_master_password(
-          params.encryptedUserKey,
+          sessionEncryptedUserKey,
           password,
-          normalizedEmail,
-          params.kdf,
+          mpSalt,
+          sessionKdf,
         );
         unwrapped.fill(0);
         return true;
       } catch {
         return false;
+      }
+    },
+    async deriveMasterPasswordHash(password: string): Promise<string> {
+      assertAlive();
+      return deriveMasterPasswordHash(password, mpSalt, sessionKdf);
+    },
+    async createPasskeyPrfKeySet(prfOutput: ArrayBuffer | Uint8Array): Promise<PasskeyPrfKeySet> {
+      assertAlive();
+      let prfKey: Uint8Array | null = null;
+      let userKeyBytes: Uint8Array | null = null;
+      let privKey: Uint8Array | null = null;
+      let pubKey: Uint8Array | null = null;
+      try {
+        prfKey = await derivePrfSymmetricKey(prfOutput);
+        const userKeyB64 = String(await client.crypto().get_user_encryption_key());
+        userKeyBytes = base64ToBytes(userKeyB64);
+        privKey = bg.PureCrypto.make_public_key_encryption_private_key(
+          bg.PublicKeyEncryptionAlgorithm.RsaOaepSha1,
+        );
+        pubKey = bg.PureCrypto.derive_public_key_encryption_public_key(privKey);
+        const encryptedPrivateKey = bg.PureCrypto.wrap_public_key_encryption_private_key(
+          privKey,
+          prfKey,
+        );
+        const encryptedPublicKey = bg.PureCrypto.wrap_public_key_encryption_public_key(
+          pubKey,
+          userKeyBytes,
+        );
+        const encryptedUserKey = String(
+          bg.PureCrypto.encapsulate_key_unsigned(
+            userKeyB64,
+            bytesToBase64(pubKey),
+            bg.UnsignedSharedKeyNamespace.PasskeyPrf,
+          ),
+        );
+        return { encryptedUserKey, encryptedPublicKey, encryptedPrivateKey };
+      } finally {
+        prfKey?.fill(0);
+        userKeyBytes?.fill(0);
+        privKey?.fill(0);
+        pubKey?.fill(0);
       }
     },
     async initOrgCrypto(orgKeys: Map<string, string>) {
@@ -363,37 +518,39 @@ export async function createVaultCryptoSession(params: {
       return {
         cipher: ctx.cipher as unknown as Cipher,
         encryptedFor: String(ctx.encryptedFor),
+        ...(ctx.encryptedByKeyId ? { encryptedByKeyId: String(ctx.encryptedByKeyId) } : {}),
       };
     },
     async encryptAttachment(cipherView, rawCipher, fileName, plainBytes) {
       assertAlive();
-      let wrappingKey: Uint8Array;
-      if (typeof cipherView.key === "string" && cipherView.key) {
-        wrappingKey = base64ToBytes(cipherView.key);
-      } else if (cipherView.organizationId) {
-        throw new Error(
-          "Cannot attach files to a legacy organization item without a per-item key. Re-save the item first to upgrade its key.",
-        );
-      } else {
-        const userKeyB64 = await client.crypto().get_user_encryption_key();
-        const userKeyBytes = base64ToBytes(String(userKeyB64));
-        try {
-          wrappingKey = rawCipher?.key
-            ? bg.PureCrypto.unwrap_symmetric_key(rawCipher.key as never, userKeyBytes)
-            : userKeyBytes.slice();
-        } finally {
-          userKeyBytes.fill(0);
-        }
-      }
-      const attKey = bg.PureCrypto.make_user_key_aes256_cbc_hmac();
+      let wrappingKey: Uint8Array | null = null;
+      let attKey: Uint8Array | null = null;
       try {
+        if (typeof cipherView.key === "string" && cipherView.key) {
+          wrappingKey = base64ToBytes(cipherView.key);
+        } else if (cipherView.organizationId) {
+          throw new Error(
+            "Cannot attach files to a legacy organization item without a per-item key. Re-save the item first to upgrade its key.",
+          );
+        } else {
+          const userKeyB64 = await client.crypto().get_user_encryption_key();
+          const userKeyBytes = base64ToBytes(String(userKeyB64));
+          try {
+            wrappingKey = rawCipher?.key
+              ? bg.PureCrypto.unwrap_symmetric_key(rawCipher.key as never, userKeyBytes)
+              : userKeyBytes.slice();
+          } finally {
+            userKeyBytes.fill(0);
+          }
+        }
+        attKey = bg.PureCrypto.make_user_key_aes256_cbc_hmac();
         const encryptedData = bg.PureCrypto.symmetric_encrypt_filedata(plainBytes, attKey);
         const encryptedFileName = bg.PureCrypto.symmetric_encrypt_string(fileName, wrappingKey);
         const encryptedKey = bg.PureCrypto.wrap_symmetric_key(attKey, wrappingKey);
         return { encryptedFileName, encryptedKey, encryptedData };
       } finally {
-        attKey.fill(0);
-        wrappingKey.fill(0);
+        attKey?.fill(0);
+        wrappingKey?.fill(0);
       }
     },
     decryptAttachment(rawCipher, attachment, encryptedBytes) {
@@ -436,6 +593,7 @@ export async function createVaultCryptoSession(params: {
     destroy() {
       if (destroyed) return;
       destroyed = true;
+      sessionEncryptedUserKey = null;
       try {
         client.free();
       } catch {

@@ -70,8 +70,10 @@ export async function createMockVaultwardenServer({
   const userId = "11111111-1111-4111-8111-111111111111";
   const userKey = bw.PureCrypto.make_user_key_aes256_cbc_hmac();
   const encUserKey = bw.PureCrypto.encrypt_user_key_with_master_password(userKey, password, normalizedEmail, kdf);
-  const rsaPriv = bw.PureCrypto.rsa_generate_keypair();
-  const encPrivKey = bw.PureCrypto.wrap_decapsulation_key(rsaPriv, userKey);
+  const rsaPriv = bw.PureCrypto.make_public_key_encryption_private_key(
+    bw.PublicKeyEncryptionAlgorithm.RsaOaepSha1,
+  );
+  const encPrivKey = bw.PureCrypto.wrap_public_key_encryption_private_key(rsaPriv, userKey);
 
   // Initialize an SDK client just to encrypt realistic seed fixtures
   const managed = new bw.ManagedSettingsClient();
@@ -352,6 +354,30 @@ export async function createMockVaultwardenServer({
 
   const validTokens = new Set();
   const remembered2faByDevice = new Map();
+  const passkeys = new Map([
+    [
+      "pk-demo-yubikey",
+      {
+        id: "pk-demo-yubikey",
+        name: "YubiKey C NFC (Demo)",
+        prfStatus: 0,
+        encryptedUserKey: null,
+        encryptedPublicKey: null,
+        object: "webauthnCredential",
+      },
+    ],
+    [
+      "pk-demo-touchid",
+      {
+        id: "pk-demo-touchid",
+        name: "MacBook Touch ID (Demo)",
+        prfStatus: 1,
+        encryptedUserKey: null,
+        encryptedPublicKey: null,
+        object: "webauthnCredential",
+      },
+    ],
+  ]);
 
   const requireAuth = (req, res) => {
     const auth = req.headers.authorization || "";
@@ -373,6 +399,121 @@ export async function createMockVaultwardenServer({
       if (method === "POST" && pathname === "/identity/accounts/prelogin") {
         await readBody(req);
         return sendJson(res, 200, preloginData);
+      }
+
+      // Passkey login assertion options (Vaultwarden 1.38+)
+      if (method === "GET" && pathname === "/identity/accounts/webauthn/assertion-options") {
+        return sendJson(res, 200, {
+          object: "webAuthnLoginAssertionOptions",
+          token: crypto.randomBytes(16).toString("base64url"),
+          options: {
+            challenge: crypto.randomBytes(32).toString("base64url"),
+            timeout: 60000,
+            rpId: "localhost",
+            allowCredentials: [],
+            userVerification: "required",
+            extensions: null,
+          },
+        });
+      }
+
+      // Passkeys list & management (Vaultwarden 1.38+)
+      if (method === "GET" && pathname === "/api/webauthn") {
+        if (!requireAuth(req, res)) return;
+        return sendJson(res, 200, {
+          object: "list",
+          data: [...passkeys.values()],
+          continuationToken: null,
+        });
+      }
+
+      if (method === "POST" && pathname === "/api/webauthn/attestation-options") {
+        if (!requireAuth(req, res)) return;
+        const body = JSON.parse(await readBody(req));
+        if (body.masterPasswordHash !== expectedAuthHash) {
+          return sendJson(res, 400, { message: "Invalid master password." });
+        }
+        return sendJson(res, 200, {
+          object: "webauthnCredentialCreateOptions",
+          token: crypto.randomBytes(16).toString("base64url"),
+          options: {
+            rp: { name: "Lightwarden Demo", id: "localhost" },
+            user: {
+              id: Buffer.from(userId).toString("base64url"),
+              name: normalizedEmail,
+              displayName: "Lightwarden Demo",
+            },
+            challenge: crypto.randomBytes(32).toString("base64url"),
+            pubKeyCredParams: [
+              { type: "public-key", alg: -7 },
+              { type: "public-key", alg: -257 },
+            ],
+            timeout: 60000,
+            excludeCredentials: [],
+            authenticatorSelection: {
+              residentKey: "required",
+              requireResidentKey: true,
+              userVerification: "required",
+            },
+            attestation: "none",
+            extensions: null,
+          },
+        });
+      }
+
+      if (method === "POST" && pathname === "/api/webauthn/assertion-options") {
+        if (!requireAuth(req, res)) return;
+        const body = JSON.parse(await readBody(req));
+        if (body.masterPasswordHash !== expectedAuthHash) {
+          return sendJson(res, 400, { message: "Invalid master password." });
+        }
+        return sendJson(res, 200, {
+          object: "webAuthnLoginAssertionOptions",
+          token: crypto.randomBytes(16).toString("base64url"),
+          options: {
+            challenge: crypto.randomBytes(32).toString("base64url"),
+            timeout: 60000,
+            rpId: "localhost",
+            allowCredentials: [],
+            userVerification: "required",
+            extensions: null,
+          },
+        });
+      }
+
+      if (method === "POST" && pathname === "/api/webauthn") {
+        if (!requireAuth(req, res)) return;
+        const body = JSON.parse(await readBody(req));
+        const id = crypto.randomUUID();
+        const prfStatus = !body.supportsPrf
+          ? 2
+          : body.encryptedUserKey && body.encryptedPublicKey && body.encryptedPrivateKey
+            ? 0
+            : 1;
+        const cred = {
+          id,
+          name: String(body.name || "Passkey"),
+          prfStatus,
+          encryptedUserKey: body.encryptedUserKey || null,
+          encryptedPublicKey: body.encryptedPublicKey || null,
+          object: "webauthnCredential",
+        };
+        passkeys.set(id, cred);
+        return sendJson(res, 200, cred);
+      }
+
+      const pkDeleteMatch = /^\/api\/webauthn\/([^/]+)\/delete$/.exec(pathname);
+      if (method === "POST" && pkDeleteMatch) {
+        if (!requireAuth(req, res)) return;
+        const body = JSON.parse(await readBody(req));
+        if (body.masterPasswordHash !== expectedAuthHash) {
+          return sendJson(res, 400, { message: "Invalid master password." });
+        }
+        const id = decodeURIComponent(pkDeleteMatch[1]);
+        if (!passkeys.delete(id)) {
+          return sendJson(res, 404, { message: "Credential not found." });
+        }
+        return sendJson(res, 200, {});
       }
 
       // Token login / refresh
